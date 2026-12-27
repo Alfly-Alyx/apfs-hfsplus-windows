@@ -81,6 +81,27 @@ public static class Trim {
             return DeviceIoControl(h, 0x90078, IntPtr.Zero, 0, o, 4, out n, IntPtr.Zero) ? (o[0] & 1).ToString() : "erreur " + Marshal.GetLastWin32Error();
         }
     }
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)] delegate int Rappel(IntPtr n, IntPtr c, int action, IntPtr data, int taille);
+    [DllImport("cfgmgr32")] static extern int CM_Register_Notification(byte[] filtre, IntPtr c, Rappel r, out IntPtr n);
+    [DllImport("cfgmgr32")] static extern int CM_Unregister_Notification(IntPtr n);
+    /* L'evenement GUID_IO_VOLUME_NEED_CHKDSK arrive-t-il aux programmes quand ce volume est parcouru ? */
+    public static string Alerte(string d) {
+        var voulu = new Guid("799a0960-0a0b-4e03-ad88-2fa7c6ce748a"); int recus = 0; IntPtr n;
+        Rappel r = (a, b, action, data, taille) => {
+            if (action == 6 && (Guid)Marshal.PtrToStructure(new IntPtr(data.ToInt64() + 8), typeof(Guid)) == voulu) System.Threading.Interlocked.Increment(ref recus);
+            return 0;
+        };
+        using (var h = CreateFile(@"\\.\" + d, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            var f = new byte[416]; f[0] = 0xA0; f[1] = 1; f[8] = 1;     /* CM_NOTIFY_FILTER, DEVICEHANDLE */
+            BitConverter.GetBytes(h.DangerousGetHandle().ToInt64()).CopyTo(f, 16);
+            int e = CM_Register_Notification(f, IntPtr.Zero, r, out n);
+            if (e != 0) return "inscription refusee " + e;
+            for (int i = 0; i < 3; i++) { try { System.IO.Directory.GetFileSystemEntries(d + "\\", "*", System.IO.SearchOption.AllDirectories); } catch (Exception) { } }
+            System.Threading.Thread.Sleep(1000);
+            CM_Unregister_Notification(n); GC.KeepAlive(r);
+        }
+        return recus.ToString();
+    }
     public static string Tout(string d) {
         using (var h = CreateFile(@"\\.\" + d, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
             var o = new long[2]; int n;
@@ -335,6 +356,8 @@ foreach ($x in @('P:', 'APFS'), @('Q:', 'HFS+'), @('R:', 'HFS'), @('C:', '')) {
 $abimes = @([IO.DriveInfo]::GetDrives().Name | Where-Object { $_ -notin $deja } | ForEach-Object { $_.Substring(0, 2) })
 Voir 'lettres donnees aux volumes abimes' { $abimes.Count } 2
 foreach ($d in $abimes) {
+    $vu = [Trim]::Sale($d); $nb = [Trim]::Alerte($d); Note "   $d au montage : $vu, evenements recus : $nb"
+    if ($vu -eq '0') { Voir "degat de $d vu en cours d usage : Windows prevenu une fois" { $nb } '1' }
     Note "   ouverture de $d : $(try { [IO.Directory]::GetFileSystemEntries("$d\").Count } catch { $_.Exception.InnerException.Message })"
     Note "   $d avant : $(@(Get-ChildItem "$d\" -Recurse -Force -ErrorAction SilentlyContinue).Count) elements"
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()      # un dossier illisible laisse PowerShell le garder ouvert
@@ -366,6 +389,29 @@ if (Test-Path "$Kit\instant.tgz") {
     Voir 'ecriture apres reparation' { [IO.File]::WriteAllText("$d\apres.txt", 'ok'); Get-Content "$d\apres.txt" } 'ok'
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
     Vdisk 'instant.vhdx' 'detach vdisk'
+}
+if (Test-Path "$Kit\alertes.tgz") {
+    Note '== trop abime pour etre ouvert, mal demonte sans journal, coupe pendant une ecriture'
+    tar -xf "$Kit\alertes.tgz" -C C:\essai
+    Vdisk 'alertes.vhdx' 'attach vdisk'; Start-Sleep 4
+    $num = (Get-DiskImage C:\essai\alertes.vhdx).Number
+    $l = @(Get-Partition -DiskNumber $num | Sort-Object Offset | ForEach-Object { "$($_.DriveLetter):" }); Note "   lettres : $l"
+    function Ouvrir($d) { try { [IO.Directory]::GetFileSystemEntries("$d\").Count -gt 0 } catch { $e = $_.Exception; if ($e.InnerException) { $e = $e.InnerException }; "erreur $($e.HResult -band 0xffff)" } }
+    Voir 'trop abime : erreur 1393' { Ouvrir $l[0] } 'erreur 1393'; Note "   demande sur ce volume : $([Trim]::Sale($l[0]))"
+    Voir 'mal demonte sans journal : ouvert' { Ouvrir $l[1] }; Voir 'mal demonte sans journal : a reparer' { [Trim]::Sale($l[1]) } '1'
+    Voir 'coupure rattrapee par le journal : ouvert' { Ouvrir $l[2] }; Voir 'coupure rattrapee par le journal : rien a reparer' { [Trim]::Sale($l[2]) } '0'
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    foreach ($d in $l[0], $l[1]) {
+        Lancer "$Kit\apfshfs-disk.exe" "$d /F"; Voir "$d repare" { $script:code } 1
+        Voir "$d s ouvre ensuite" { Ouvrir $d }; Voir "$d n est plus a reparer" { [Trim]::Sale($d) } '0'
+    }
+    Note '== ce que Windows en dit de lui-meme'
+    Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Id -in 26, 55, 98, 130, 131, 132, 133, 134 -or $_.Message -match 'chkdsk|corrupt' } | Select-Object -First 12 |
+        ForEach-Object { Note "   journal $($_.LogName), $($_.ProviderName) $($_.Id) : $(($_.Message -replace '\s+', ' ').Substring(0, [Math]::Min(200, ($_.Message -replace '\s+', ' ').Length)))" }
+    Get-Process | Where-Object MainWindowTitle | ForEach-Object { Note "   fenetre : $($_.ProcessName), $($_.MainWindowTitle)" }
+    Note "   Explorateur lance : $([bool](Get-Process explorer -ErrorAction SilentlyContinue))"
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers(); Vdisk 'alertes.vhdx' 'detach vdisk'
 }
 if (Test-Path "$Kit\uraw.dll") {
     Note '== vrai chkdsk, avec le module de VolFormat'
