@@ -74,6 +74,13 @@ public static class Trim {
             return DeviceIoControl(h, 0x9001C, IntPtr.Zero, 0, o, 16, out n, IntPtr.Zero) ? "fait" : "erreur " + Marshal.GetLastWin32Error();
         }
     }
+    /* Ce que Windows demande pour savoir si un volume est a reparer (FSCTL_IS_VOLUME_DIRTY) : 1, ou 0. */
+    public static string Sale(string d) {
+        using (var h = CreateFile(@"\\.\" + d, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            var o = new long[2]; int n;
+            return DeviceIoControl(h, 0x90078, IntPtr.Zero, 0, o, 4, out n, IntPtr.Zero) ? (o[0] & 1).ToString() : "erreur " + Marshal.GetLastWin32Error();
+        }
+    }
     public static string Tout(string d) {
         using (var h = CreateFile(@"\\.\" + d, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
             var o = new long[2]; int n;
@@ -296,6 +303,8 @@ foreach ($n in $nosFormats) {
 }
 "select vdisk file=C:\essai\format.vhdx`ndetach vdisk" | Set-Content C:\essai\d.txt -Encoding ascii
 diskpart /s C:\essai\d.txt | Out-Null
+Note '== volumes sains : rien a reparer'
+foreach ($d in 'P:', 'Q:', 'R:') { Voir "$d sain pour Windows" { [Trim]::Sale($d) } '0' }
 Note '== reparation de volumes abimes'
 tar -xf "$Kit\abime.tgz" -C C:\essai
 $deja = [IO.DriveInfo]::GetDrives().Name
@@ -329,6 +338,7 @@ foreach ($d in $abimes) {
     Note "   ouverture de $d : $(try { [IO.Directory]::GetFileSystemEntries("$d\").Count } catch { $_.Exception.InnerException.Message })"
     Note "   $d avant : $(@(Get-ChildItem "$d\" -Recurse -Force -ErrorAction SilentlyContinue).Count) elements"
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()      # un dossier illisible laisse PowerShell le garder ouvert
+    Voir "$d annonce a Windows comme a reparer" { [Trim]::Sale($d) } '1'
     Lancer "$Kit\apfshfs-disk.exe" "$d /C"; Voir "anomalies vues sur $d" { $script:code } 3
     $n = @{ APFS = 'APFS'; HFS = 'HFS+' }[([IO.DriveInfo]$d).DriveFormat.TrimEnd('+')]
     Voir "chkdsk, DLL $n sur $d abime, sans /f" { [Chk]::Faire((Dll $n), "\??\$d", $false) } '3 True'
@@ -339,6 +349,7 @@ foreach ($d in $abimes) {
     $e = $null; $n = @(Get-ChildItem "$d\" -Recurse -Force -ErrorVariable e -ErrorAction SilentlyContinue).Count
     $e | Select-Object -First 5 | ForEach-Object { Note "   $($_.Exception.Message)" }; [GC]::Collect(); [GC]::WaitForPendingFinalizers()
     Note "   $d apres : $n elements"; Voir "$d relu en entier" { $n -gt 100 -and $e.Count -eq 0 }
+    Voir "$d repare, plus rien a annoncer" { [Trim]::Sale($d) } '0'
     Voir "$d accepte l ecriture" { [IO.File]::WriteAllText("$d\apres.txt", 'ok'); Get-Content "$d\apres.txt" } 'ok'
 }
 if (Test-Path "$Kit\instant.tgz") {

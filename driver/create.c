@@ -367,7 +367,7 @@ static NTSTATUS OpenLocked(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
         ExAcquireResourceExclusiveLite(&Vcb->Meta, TRUE);
         e = fs_pack_open(&Vcb->V, &Fcb->Info, &Fcb->Pack);
         ExReleaseResourceLite(&Vcb->Meta);
-        if (e) { Status = HfspStatus(e); HfspDerefFcb(Fcb); }
+        if (e) { Status = HfspStatus(e); Irp->IoStatus.Information = HFSP_CONTENT; HfspDerefFcb(Fcb); }
     }
     if (NT_SUCCESS(Status)) {
         /* Remplacer le contenu demande le droit d'ecrire, meme si l'appelant ne l'a pas dit. */
@@ -386,7 +386,7 @@ static NTSTATUS OpenLocked(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
             ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
             Status = HfspUnpack(Fcb);
             ExReleaseResourceLite(&Fcb->Main);
-            if (!NT_SUCCESS(Status)) IoRemoveShareAccess(Fo, &Fcb->Share);
+            if (!NT_SUCCESS(Status)) { IoRemoveShareAccess(Fo, &Fcb->Share); Irp->IoStatus.Information = HFSP_CONTENT; }
         }
         if (NT_SUCCESS(Status) && Overwrite) {
             Fo->SectionObjectPointer = &Fcb->Section;

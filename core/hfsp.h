@@ -87,6 +87,7 @@ struct hfsp_vol {
     uint8_t uuid[8];
     uint32_t journal_files[2];  /* .journal et .journal_info_block : ni modifies, ni deplaces, ni supprimes */
     uint8_t hfsx, journaled, unclean;
+    uint8_t damaged;            /* note comme incoherent par un systeme precedent, ou journal illisible : a reparer */
     uint8_t locked;           /* protege en ecriture par son en-tete */
     struct hfsp_btree attr;   /* attributs, ouverts a la demande : passer par hfsp_xattr */
     struct hfsp_fork attr_fork;

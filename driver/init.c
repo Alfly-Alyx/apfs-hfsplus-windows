@@ -113,6 +113,33 @@ static LONG HfspFilter(NTSTATUS Code)
     return FsRtlIsNtstatusExpected(Code) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* Previent Windows, une fois par montage, que ce volume est a reparer. Au debut d'une demande sans danger, hors de tout verrou :
+ * l'evenement demande un fichier ouvert, qui n'existe pas encore au montage. L'Explorateur en envoie aussitot. */
+static VOID HfspTellDamage(PDEVICE_OBJECT Dev, PIO_STACK_LOCATION Sp)
+{
+    PHFSP_VCB Vcb = Dev->DeviceExtension;
+    if (Dev == Global.FsDevice || !Sp->FileObject || Vcb->Magic != VCB_MAGIC || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (Sp->MajorFunction != IRP_MJ_QUERY_VOLUME_INFORMATION && Sp->MajorFunction != IRP_MJ_DIRECTORY_CONTROL) return;
+    if (!HfspNeedsRepair(Vcb) || Vcb->Dead || Vcb->LockFile || Vcb->WriteProtected || InterlockedExchange(&Vcb->Told, 1)) return;
+    FsRtlNotifyVolumeEvent(Sp->FileObject, FSRTL_VOLUME_NEEDS_CHKDSK);
+}
+
+/* Une structure invalide, rencontree par n'importe quelle demande : le volume est a reparer. Le contenu d'un fichier compresse par
+ * macOS n'en fait pas partie : la reparation ne le verifie pas, et la question reviendrait sans fin. */
+static VOID HfspNoteDamage(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
+{
+    PHFSP_VCB Vcb = Dev->DeviceExtension;
+    PHFSP_FCB Fcb;
+    if (Dev == Global.FsDevice || Sp->MajorFunction == IRP_MJ_PNP || Vcb->Magic != VCB_MAGIC) return;
+    if (Sp->MajorFunction == IRP_MJ_CREATE) {
+        if (Irp->IoStatus.Information == HFSP_CONTENT) return;
+    } else {
+        Fcb = Sp->FileObject ? Sp->FileObject->FsContext : NULL;
+        if (Fcb && Fcb->Kind == FcbFile && Fcb->Info.compressed) return;
+    }
+    if (!InterlockedExchange(&Vcb->Damaged, 1)) DbgPrint("apfshfsd : volume abime, a reparer\n");
+}
+
 static NTSTATUS NTAPI HfspDispatch(PDEVICE_OBJECT Dev, PIRP Irp)
 {
     NTSTATUS Status;
@@ -127,6 +154,7 @@ static NTSTATUS NTAPI HfspDispatch(PDEVICE_OBJECT Dev, PIRP Irp)
         HfspClose(Sp);              /* peut detruire Dev : ne plus y toucher ensuite */
         Status = STATUS_SUCCESS;
     } else {
+        if (Top) HfspTellDamage(Dev, Sp);
         __try {
             Status = HfspHandle(Dev, Irp, &Ctx);
         } __except (HfspFilter(GetExceptionCode())) {
@@ -136,6 +164,7 @@ static NTSTATUS NTAPI HfspDispatch(PDEVICE_OBJECT Dev, PIRP Irp)
     if (Status == HFSP_OWNED) {
         Status = Ctx.Result;
     } else {
+        if (Status == STATUS_FILE_CORRUPT_ERROR) HfspNoteDamage(Dev, Irp, Sp);
         if (NT_ERROR(Status)) Irp->IoStatus.Information = 0;
         Irp->IoStatus.Status = Status;
         IoCompleteRequest(Irp, NT_SUCCESS(Status) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);

@@ -107,8 +107,8 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
         IoDeleteDevice(Dev);
         return Status;
     }
-    if (Vcb->V.unclean)
-        DbgPrint("apfshfsd : volume mal demonte, a reparer ; lecture seule\n");
+    if (HfspNeedsRepair(Vcb))
+        DbgPrint("apfshfsd : volume %s, a reparer%s\n", Vcb->V.damaged ? "abime" : "mal demonte", Vcb->V.writable ? "" : " ; lecture seule");
 
     n = min(Vcb->V.label_len, MAXIMUM_VOLUME_LABEL_LENGTH / sizeof(WCHAR));
     RtlCopyMemory(Vpb->VolumeLabel, Vcb->V.label, n * sizeof(WCHAR));
@@ -332,6 +332,14 @@ static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Code == FSCTL_HFSP_DISK) {
         if (Sp->Parameters.FileSystemControl.OutputBufferLength < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
         *(PULONG)Irp->AssociatedIrp.SystemBuffer = (Vcb->Trim ? HFSP_SSD : 0) | (Vcb->Seeks ? HFSP_HDD : 0);
+        Irp->IoStatus.Information = sizeof(ULONG);
+        return STATUS_SUCCESS;
+    }
+    if (Code == FSCTL_IS_VOLUME_DIRTY) {        /* memes reponses que FAT */
+        if (!Irp->AssociatedIrp.SystemBuffer) return STATUS_INVALID_USER_BUFFER;
+        if (Fcb->Kind != FcbVolume || Sp->Parameters.FileSystemControl.OutputBufferLength < sizeof(ULONG)) return STATUS_INVALID_PARAMETER;
+        if (Vcb->Dead) return STATUS_VOLUME_DISMOUNTED;
+        *(PULONG)Irp->AssociatedIrp.SystemBuffer = HfspNeedsRepair(Vcb) ? VOLUME_IS_DIRTY : 0;
         Irp->IoStatus.Information = sizeof(ULONG);
         return STATUS_SUCCESS;
     }

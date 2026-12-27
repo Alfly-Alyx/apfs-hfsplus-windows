@@ -455,6 +455,7 @@ NTSTATUS HfspFlushVolume(PHFSP_VCB Vcb, BOOLEAN Held)
     e = fs_sync(&Vcb->V);
     HfspMetaLeave(Vcb);
     if (e) { DbgPrint("apfshfsd : validation impossible (%d)\n", e); Status = HfspStatus(e); }
+    if (Status == STATUS_FILE_CORRUPT_ERROR) InterlockedExchange(&Vcb->Damaged, 1);
     return Status;
 }
 

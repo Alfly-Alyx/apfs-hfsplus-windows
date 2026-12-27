@@ -493,11 +493,13 @@ int hi_log_replay(struct hfsp_vol *v, const uint8_t *vh)
     memset(&a, 0, sizeof(a));
     e = apple_area(v, vh, &a, &start, &end, &seq, &init);
     if (e == HFSP_E_IO || e == HFSP_E_NOMEM) return e;
+    if (e == HFSP_E_CORRUPT) v->damaged = 1;
     if (e) return HFSP_OK;                      /* lisible quand meme ; l'ecriture sera refusee */
     e = hi_w_open(v, 512);
     if (e) return e;
     if (!init && start != end) {
         e = replay_area(v, &a, start, end, 1);
+        if (e == HFSP_E_CORRUPT) v->damaged = 1;
         if (e == HFSP_E_CORRUPT || e == HFSP_E_UNSUPPORTED) { hi_w_close(v); return HFSP_OK; }
         if (e) return e;
     }

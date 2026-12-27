@@ -375,7 +375,7 @@ int main(int c, char **v)
     if (close_ && (e = fs_rw_end(&vol))) DIE("fermeture %d", e);
     if (cuts) snap();
     fs_unmount(&vol);
-    if (fs_mount(&vol, &ops, NULL, size) || (close_ && vol.unclean) || (close_ && compare(&vol, m, nobj, 1))) DIE("relecture");
+    if (fs_mount(&vol, &ops, NULL, size) || (close_ && (vol.unclean || vol.damaged)) || (close_ && compare(&vol, m, nobj, 1))) DIE("relecture");
     fs_unmount(&vol);
     for (i = 0, e = 0; i < nobj; i++) e += m[i].used;
     printf("%ld operations, %d elements, %d refus faute de place, %zu ecritures, %d validations\n", ops_n, e, fs, nw, nsn);
@@ -399,7 +399,7 @@ int main(int c, char **v)
         for (s = nsn - 1; s > 0 && sn[s].at > at; s--) {}
         if (getenv("BRUT") && k < 12) { snprintf(p, sizeof(p), "%s.brut%ld", v[1], k); f = fopen(p, "wb"); fwrite(disk, 1, size, f); fclose(f); }
         e = fs_mount(&vol, &ops, NULL, size);
-        if (e || vol.unclean) { bad++; fprintf(stderr, "coupure %ld a %zu : montage %d, mal ferme %d\n", k, at, e, vol.unclean); if (!e) fs_unmount(&vol); continue; }
+        if (e || vol.unclean || vol.damaged) { bad++; fprintf(stderr, "coupure %ld a %zu : montage %d, mal ferme %d, abime %d\n", k, at, e, vol.unclean, vol.damaged); if (!e) fs_unmount(&vol); continue; }
         /* Lecture seule d'abord : journal relu en memoire ; puis en ecriture. */
         { int r; for (r = 0; r < 2; r++) {
             int q, w = -1;

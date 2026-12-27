@@ -923,6 +923,7 @@ int hfsp_mount(struct hfsp_vol *v, const struct hfsp_ops *ops, void *ctx, uint64
     attr = be32(h + 4);
     v->journaled = (attr >> 13) & 1;
     v->unclean = (!((attr >> 8) & 1) && !(v->w && v->w->trusted)) || ((attr >> 11) & 1);
+    if ((attr >> 11) & 1) v->damaged = 1;
     v->locked = (attr & 0x8080) != 0;
     v->create_date = be32(h + 16);
     v->file_count = be32(h + 32);

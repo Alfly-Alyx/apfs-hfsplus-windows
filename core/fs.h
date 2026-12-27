@@ -44,7 +44,10 @@ struct fs_vol {
     uint64_t total_blocks, free_blocks, create;
     uint64_t stamp;             /* change a chaque modification du volume */
     uint8_t uuid[8];
-    uint8_t case_sensitive, unclean;
+    uint8_t case_sensitive;
+    uint8_t unclean;            /* mal demonte, sans journal pour le remettre d'aplomb : a verifier avant d'y ecrire */
+    uint8_t damaged;            /* abime, vu au montage ou a fs_rw_begin. Une coupure rattrapee par un journal ou un point de
+                                 * controle ne compte pas, ni un volume chiffre, scelle ou inconnu. */
     uint8_t writable;           /* fs_rw_begin a reussi */
     int32_t tz;                 /* HFS simple : heure locale - GMT, en secondes */
     struct fs_info root;

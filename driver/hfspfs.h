@@ -38,6 +38,8 @@ typedef struct _HFSP_VCB {
     PFILE_OBJECT LockFile;
     LONG Busy;                      /* validation en cours ; protege par Global.Lock */
     LONG DirtyFiles;
+    LONG Damaged;                   /* structure invalide rencontree depuis le montage ; voir aussi V.damaged et V.unclean */
+    LONG Told;                      /* Windows est prevenu */
     ULONG FlushPass;
     LONGLONG LastSync;
     BOOLEAN WriteProtected;
@@ -123,6 +125,10 @@ extern HFSP_GLOBAL Global;
 
 /* Une fonction qui garde ou transmet l'IRP rend HFSP_OWNED ; *Result est alors rendu tel quel. */
 #define HFSP_OWNED ((NTSTATUS)0xE0480001L)
+/* IoStatus.Information d'une ouverture refusee par STATUS_FILE_CORRUPT_ERROR : le contenu de ce fichier est en cause, pas le volume. */
+#define HFSP_CONTENT ((ULONG_PTR)0x48465350)
+/* Le volume demande une reparation. */
+#define HfspNeedsRepair(Vcb) ((Vcb)->Damaged || (Vcb)->V.damaged || (Vcb)->V.unclean)
 typedef struct { NTSTATUS Result; } HFSP_CTX;
 
 PVOID HfspAlloc(SIZE_T n);

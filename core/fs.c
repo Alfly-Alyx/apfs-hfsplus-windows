@@ -105,7 +105,8 @@ static int mount_apfs(struct fs_vol *v)
     v->fsname = name;
     v->block_size = c->block_size; v->total_blocks = c->blocks; v->free_blocks = c->free_blocks;
     v->stamp = c->xid;
-    v->unclean = c->older;
+    v->damaged = c->older;
+    for (i = 0; i < c->nfs; i++) if (c->fs[i].err == HFSP_E_CORRUPT) v->damaged = 1;
     memcpy(v->uuid, c->uuid, 8);
     memcpy(v->label, f->label, f->label_len * sizeof(*v->label));
     v->label_len = f->label_len;
@@ -144,7 +145,8 @@ static int mount_hfsp(struct fs_vol *v)
     v->create = hfsp_time_to_nt(h->create_date);
     v->stamp = ((uint64_t)h->free_blocks << 32) + ((uint64_t)h->folder_count << 16) + h->file_count;
     v->case_sensitive = h->cat.binary_compare;
-    v->unclean = h->unclean;
+    v->damaged = h->damaged;
+    v->unclean = h->unclean && !h->damaged;
     memcpy(v->uuid, h->uuid, 8);
     memcpy(v->label, h->label, h->label_len * sizeof(*v->label));
     v->label_len = h->label_len;
@@ -246,7 +248,7 @@ static int read_link(struct fs_vol *v, const struct fs_info *i, uint16_t *t, uin
         while (size && !text[size - 1]) size--;
         for (at = 0; at < size; at++) if (text[at] == ':') text[at] = 1;        /* se note "/" sur le disque */
     }
-    if (!e && !size) e = HFSP_E_CORRUPT;
+    if (!e && !size) e = HFSP_E_UNSUPPORTED;      /* lien vide : le volume, lui, n'est pas abime */
     *form = FS_TO_HERE;
     if (!e && size > 5 && (!memcmp(text, foreign[0], 4) || !memcmp(text, foreign[1], 4))) {
         *form = text[1] == '?' ? FS_TO_JUNCTION : FS_TO_LINK;
@@ -285,7 +287,7 @@ static int read_link(struct fs_vol *v, const struct fs_info *i, uint16_t *t, uin
     if (!e && text[size - 1] == '/' && n && t[n - 1] != '\\' && n < FS_LINK_MAX) t[n++] = '\\';
     ops->free(ctx, text);
     *len = n;
-    return e ? e : n ? HFSP_OK : HFSP_E_CORRUPT;
+    return e ? e : n ? HFSP_OK : HFSP_E_UNSUPPORTED;
 }
 
 static int by_id(struct fs_vol *v, uint32_t vol, uint64_t id, struct fs_info *o)
@@ -862,6 +864,7 @@ static uint32_t mac_now(uint64_t gmt, int32_t tz)
 
 int fs_rw_begin(struct fs_vol *v, uint32_t sector, uint64_t gmt, int32_t tz)
 {
+    uint32_t i;
     int e;
     v->tz = tz;
     if (v->type == FS_APFS) {
@@ -872,6 +875,8 @@ int fs_rw_begin(struct fs_vol *v, uint32_t sector, uint64_t gmt, int32_t tz)
         }
     } else e = hfsp_rw_begin(&v->u.h, sector, mac_now(gmt, 0), mac_now(gmt, tz));
     v->writable = !e;
+    if (e == HFSP_E_CORRUPT) v->damaged = 1;
+    if (v->type == FS_APFS) for (i = 0; i < v->u.a.nfs; i++) if (v->u.a.fs[i].ro == HFSP_E_CORRUPT) v->damaged = 1;
     if (!e) refresh(v);
     return e;
 }
