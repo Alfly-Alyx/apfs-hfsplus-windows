@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Verification et reparation APFS. Hors du noyau : les catalogues tiennent en memoire. */
+#ifndef APFS_CHECK_H
+#define APFS_CHECK_H
+#include "apfs.h"
+
+struct apfs_check {
+    int repair;
+    uint32_t sector;            /* secteur du disque ; ecritures alignees dessus */
+    int64_t now;                /* ns depuis 1970 */
+    void (*say)(void *ctx, const char *line);   /* UTF-8, sans fin de ligne */
+    void *say_ctx;
+    const char *(*text)(const char *);          /* traduit un message ; NULL : francais */
+    /* resultats */
+    uint32_t found;             /* anomalies au premier passage */
+    uint32_t left;              /* apres reparation ; egal a found sans reparation */
+    uint32_t skipped;           /* volumes non controles en entier (chiffres, scelles, instantanes) */
+    uint32_t files, folders;
+};
+
+/* HFSP_E_NOTHFS : pas de l'APFS, rien n'a ete ecrit. HFSP_E_NOSPACE : pas assez de place pour finir.
+ * HFSP_E_CORRUPT : aucun point de controle utilisable, rien n'a ete ecrit.
+ * La reparation passe par les points de controle : une coupure laisse l'etat precedent entier. */
+int apfs_check(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, struct apfs_check *r);
+#endif

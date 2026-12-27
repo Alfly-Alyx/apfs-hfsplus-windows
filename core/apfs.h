@@ -1,0 +1,142 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Moteur APFS. Memes regles que hfsp.h : aucun appel au
+ * systeme, et l'appelant serialise les appels sur un meme conteneur.
+ */
+#ifndef APFS_H
+#define APFS_H
+#include "hfsp.h"
+
+#define APFS_ROOT_ID     2u
+#define APFS_DEPTH_MAX   12
+#define APFS_CACHE_NODES 64
+#define APFS_HOLE        (~0ull)
+#define APFS_LABEL_MAX   127
+#define APFS_NORM_MAX    4096
+
+/* Lecture d'un dossier : dernier nom rendu. A zero au depart. */
+struct apfs_dirpos { uint32_t num; uint8_t name[1024]; };
+
+struct apfs_run { uint64_t off, disk, len; };       /* octets ; disk = APFS_HOLE : zeros */
+struct apfs_map { uint32_t nruns, cap; struct apfs_run *runs; };
+
+/* Ce qu'une operation annulee doit retrouver. Blocs, puis compteurs du volume. */
+struct apfs_fs_state {
+    uint64_t sblock, omap_obj, omap, ext;       /* en-tete, objet omap, racines des arbres */
+    uint64_t used, alloced, freed, next_id, files, dirs, links, others;
+};
+
+/* Ou se trouve un objet virtuel : remplace l'omap quand il est illisible. Trie par oid. */
+struct apfs_where { uint64_t oid, block, xid; };
+
+struct apfs_fs {
+    int err;                    /* autre que 0 : volume non lisible, et pourquoi */
+    int ro;                     /* autre que 0 : volume non modifiable, et pourquoi */
+    uint64_t oid, root, xid;    /* root : oid de la racine des fichiers */
+    struct apfs_fs_state s, save;
+    uint64_t quota, held;       /* blocs : maximum permis, minimum garanti */
+    uint8_t uuid[16];
+    uint8_t fold, hashed;       /* casse ignoree ; noms ranges par empreinte */
+    uint8_t prealloc;           /* les plages au-dela de la taille portent un drapeau */
+    uint8_t dirty, relabel;
+    struct apfs_where *map;     /* verification seulement */
+    uint32_t nmap;
+    uint64_t snaps;             /* arbre des instantanes */
+    uint64_t nsnap;             /* nombre d'instantanes */
+    uint64_t snap;              /* transaction du dernier instantane : ce qui date d'elle ou d'avant ne bouge plus */
+    uint16_t label[APFS_LABEL_MAX];
+    uint16_t label_len;
+};
+
+struct apfs_slot { uint64_t block; uint32_t stamp; uint8_t *data; };
+
+struct apfs_ct {
+    const struct hfsp_ops *ops;
+    void *ctx;
+    uint32_t block_size, stamp, nfs;
+    uint64_t blocks, free_blocks, xid, omap;
+    uint8_t uuid[16];
+    uint8_t older;              /* le point de controle le plus recent etait illisible */
+    struct apfs_fs *fs;
+    struct apfs_slot cache[APFS_CACHE_NODES];
+    uint32_t *norm;             /* 2 noms normalises */
+    uint8_t *sb;                /* en-tete du conteneur, et son bloc */
+    uint64_t sb_block;
+    struct apfs_w *w;           /* ouvert en ecriture */
+    /* Verification : cherche les objets d'un volume (nul : du conteneur) dont l'omap est illisible.
+     * Son existence rend aussi le montage plus tolerant : les defauts sont notes, pas refuses. */
+    int (*rescue)(struct apfs_ct *c, struct apfs_fs *f, uint64_t omap);
+    struct apfs_where *map;
+    uint32_t nmap;
+    uint64_t top;               /* plus grande transaction vue, meme illisible */
+};
+
+struct apfs_info {
+    uint64_t id, parent, stream; /* stream : cle des plages */
+    uint8_t kind, compressed, invisible, locked;    /* kind : enum hfsp_kind */
+    uint8_t alias;              /* note comme alias par le Finder */
+    uint8_t split;              /* trous ou blocs partages possibles : voir apfs_own */
+    uint32_t links;
+    int64_t create, modify, access;                 /* ns depuis 1970 */
+    uint64_t size, alloc;
+};
+
+int  apfs_mount(struct apfs_ct *c, const struct hfsp_ops *ops, void *ctx, uint64_t part_size);
+/* Pour la verification : point de controle le plus recent avant below. */
+int  apfs_mount_below(struct apfs_ct *c, const struct hfsp_ops *ops, void *ctx, uint64_t part_size, uint64_t below,
+                      int (*rescue)(struct apfs_ct *, struct apfs_fs *, uint64_t));
+void apfs_unmount(struct apfs_ct *c);
+int  apfs_get(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, struct apfs_info *out);
+int  apfs_lookup(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len,
+                 struct apfs_info *out, uint16_t *real, uint16_t *real_len);
+int  apfs_readdir(struct apfs_ct *c, struct apfs_fs *f, uint64_t dir, struct apfs_dirpos *pos,
+                  uint16_t *name, uint16_t *len, struct apfs_info *out);
+/* Noms Windows egaux, casse ignoree. */
+int  apfs_same_name(struct apfs_ct *c, const uint16_t *a, uint32_t la, const uint16_t *b, uint32_t lb);
+/* Premier nom d'un objet et son dossier. name : FS_NAME_MAX unites. */
+int  apfs_name(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t *parent, uint16_t *name, uint16_t *len);
+int  apfs_read_link(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint8_t *out, uint32_t max, uint32_t *len);
+int  apfs_map_file(struct apfs_ct *c, struct apfs_fs *f, const struct apfs_info *i, struct apfs_map *m);
+void apfs_map_free(struct apfs_ct *c, struct apfs_map *m);
+int  apfs_map_offset(const struct apfs_map *m, uint64_t off, uint64_t *disk, uint64_t *run);
+
+/* ---- ecriture ---------------------------------------------------------
+ *
+ * Rien n'est modifie sur place : les blocs changes sont ecrits ailleurs, puis un
+ * nouveau point de controle les rend visibles d'un coup (apfs_sync, ou de lui-meme
+ * quand il y a assez de modifications). Une coupure laisse le point precedent.
+ * Une operation qui echoue ne change rien. Donnees : memes regles que dans hfsp.h.
+ * Heures en ns depuis 1970.
+ */
+int  apfs_rw_begin(struct apfs_ct *c, uint32_t sector, int64_t now);
+int  apfs_rw_end(struct apfs_ct *c);
+void apfs_now(struct apfs_ct *c, int64_t now);
+int  apfs_sync(struct apfs_ct *c);
+int  apfs_is_dirty(const struct apfs_ct *c);
+int  apfs_unchanged(struct apfs_ct *c);
+uint64_t apfs_free(const struct apfs_ct *c);     /* blocs libres pour des donnees */
+int  apfs_create(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len, int dir,
+                 struct apfs_info *out);
+int  apfs_gather(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, struct hfsp_gather *g);
+int  apfs_trim(struct apfs_ct *c, uint64_t *bytes);
+int  apfs_link(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len,
+               uint64_t to, const uint16_t *nname, uint32_t nlen);
+/* Comme hfsp_swap. */
+int  apfs_swap(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len, int dir,
+               const uint8_t *text, uint32_t size, struct apfs_info *out);
+int  apfs_remove(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len);
+int  apfs_rename(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len,
+                 uint64_t to, const uint16_t *nname, uint32_t nlen, int replace);
+int  apfs_reserve(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t bytes, struct apfs_info *out);
+int  apfs_set_size(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, struct apfs_info *out);
+int  apfs_set_used(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, struct apfs_info *out);
+/* Donne au fichier ses propres blocs entre from et to : trous remplis de zeros, blocs
+ * partages copies. A faire avant d'ecrire si split ; les plages sont a relire ensuite. */
+/* Fichier compresse : entre apfs_unpack(c, 1) et apfs_unpack(c, 0), apfs_reserve et apfs_set_size l'acceptent pour
+ * preparer ses blocs ; il reste compresse jusqu'a apfs_unpacked, qui fait tout d'un coup. */
+void apfs_unpack(struct apfs_ct *c, int on);
+int  apfs_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, int rsrc, struct apfs_info *out);
+int  apfs_own(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t from, uint64_t to, struct apfs_info *out);
+int  apfs_set_info(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint32_t mask, const struct apfs_info *i);
+int  apfs_set_label(struct apfs_ct *c, struct apfs_fs *f, const uint16_t *name, uint32_t len);
+#endif

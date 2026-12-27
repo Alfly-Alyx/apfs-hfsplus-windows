@@ -1,0 +1,19 @@
+# Essai du pilote sur une machine Windows jetable de GitHub. Part seulement quand lancer.sh pousse la branche "essais".
+name: Essai Windows
+on:
+  push:
+    branches: [essais]
+permissions:
+  contents: read
+concurrency:
+  group: essai
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Essai
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File kit\essai.ps1 -Kit "$PWD\kit"

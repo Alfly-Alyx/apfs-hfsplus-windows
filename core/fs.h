@@ -1,0 +1,117 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Facade commune aux moteurs HFS, HFS+ et APFS : le pilote ne connait qu'elle.
+ *
+ * Un conteneur APFS avec un seul volume lisible montre directement ce volume.
+ * Sinon, la racine contient un dossier par volume.
+ */
+#ifndef FS_H
+#define FS_H
+#include "hfsp.h"
+#include "apfs.h"
+
+#define FS_NAME_MAX HFSP_NAME_MAX
+#define FS_HOLE     APFS_HOLE
+
+enum { FS_LINK_FILE = 1, FS_LINK_DIR = 2 };
+#define FS_LINK_MAX 1024    /* octets sur le disque, zero final compris */
+
+enum fs_type { FS_HFSP, FS_APFS };
+
+struct fs_info {
+    uint32_t vol;               /* APFS : volume du conteneur + 1, 0 pour la racine commune */
+    uint32_t links;
+    uint64_t id, parent, stream;
+    uint8_t kind, compressed, invisible, locked, root;
+    uint8_t link;               /* lien symbolique lisible : FS_LINK_FILE ou FS_LINK_DIR ; sinon 0 */
+    uint8_t alias;              /* alias du Finder ; suivi (link) si sa cible est dans ce volume, jamais modifiable */
+    uint8_t split;              /* APFS : appeler fs_own avant d'ecrire des donnees */
+    uint64_t create, modify, access;    /* heures Windows */
+    uint64_t size, alloc;
+    struct hfsp_fork data, rsrc;        /* HFS et HFS+ ; rsrc : alias et fichiers compresses */
+};
+
+struct fs_pos { union { struct hfsp_dirpos h; struct apfs_dirpos a; uint32_t vol; } u; };
+struct fs_map { union { struct hfsp_map h; struct apfs_map a; } u; };
+
+struct fs_vol {
+    enum fs_type type;
+    union { struct hfsp_vol h; struct apfs_ct a; } u;
+    const uint16_t *fsname;     /* "HFS+", "HFS", "APFS" ; fini par un zero */
+    uint16_t label[HFSP_NAME_MAX];
+    uint16_t label_len;
+    uint32_t block_size;
+    uint64_t total_blocks, free_blocks, create;
+    uint64_t stamp;             /* change a chaque modification du volume */
+    uint8_t uuid[8];
+    uint8_t case_sensitive, unclean;
+    uint8_t writable;           /* fs_rw_begin a reussi */
+    int32_t tz;                 /* HFS simple : heure locale - GMT, en secondes */
+    struct fs_info root;
+};
+
+int  fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size);
+void fs_unmount(struct fs_vol *v);
+int  fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
+               struct fs_info *out, uint16_t *real, uint16_t *real_len);
+int  fs_readdir(struct fs_vol *v, const struct fs_info *dir, struct fs_pos *pos,
+                uint16_t *name, uint16_t *len, struct fs_info *out);
+/* Cible d'un lien symbolique, ecrite pour Windows. FS_TO_HERE : "..\\a\\b", ou "\\a\\b" depuis la racine du
+ * volume. Un lien fait par Windows vers un autre volume est garde tel quel sur le disque, sans effet sur
+ * un Mac : FS_TO_LINK et FS_TO_JUNCTION rendent alors "\\??\\C:\\a". target : FS_LINK_MAX unites. */
+enum { FS_TO_HERE, FS_TO_LINK, FS_TO_JUNCTION };
+/* Un alias du Finder se lit de meme : sa cible est donnee depuis la racine. */
+int  fs_read_link(struct fs_vol *v, const struct fs_info *i, uint16_t *target, uint32_t *len, int *form);
+/* Remplace l'element vide ou le lien de ce nom par un lien. dir : la cible est un dossier. */
+int  fs_make_link(struct fs_vol *v, const struct fs_info *in, const uint16_t *name, uint32_t nlen, int dir,
+                  const uint16_t *target, uint32_t len, int form, struct fs_info *out);
+/* Remplace un lien par un fichier ou un dossier vide. */
+int  fs_drop_link(struct fs_vol *v, const struct fs_info *in, const uint16_t *name, uint32_t nlen, int dir, struct fs_info *out);
+int  fs_map_file(struct fs_vol *v, const struct fs_info *i, struct fs_map *m);
+/* Fichier compresse par macOS (compressed) : se lit ainsi ; fs_unpack avant d'y ecrire. Une fois ouvert, la lecture ne touche ni aux
+ * arbres ni a leur memoire ; un seul appel a la fois. HFSP_E_UNSUPPORTED : methode inconnue. */
+struct fs_pack;
+int  fs_pack_open(struct fs_vol *v, const struct fs_info *i, struct fs_pack **p);
+int  fs_pack_read(struct fs_vol *v, struct fs_pack *p, uint64_t off, uint8_t *buf, uint32_t len);
+void fs_pack_close(struct fs_vol *v, struct fs_pack *p);
+/* En fait un fichier ordinaire de meme contenu, comme macOS a l'ouverture en ecriture. Coupe en route, le fichier
+ * reste compresse et lisible ; sa date ne change pas. */
+int  fs_unpack(struct fs_vol *v, struct fs_info *i);
+void fs_map_free(struct fs_vol *v, struct fs_map *m);
+/* *disk = FS_HOLE : ces octets sont des zeros. */
+int  fs_map_offset(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *disk, uint64_t *run);
+
+/* ---- ecriture : memes regles que dans hfsp.h --------------------------- */
+/* gmt : heure Windows ; tz : secondes a lui ajouter pour l'heure locale. */
+int  fs_rw_begin(struct fs_vol *v, uint32_t sector, uint64_t gmt, int32_t tz);
+int  fs_rw_end(struct fs_vol *v);
+/* Vrai si cet element peut changer : dans un conteneur APFS, un volume peut rester en lecture seule. */
+int  fs_can_write(const struct fs_vol *v, const struct fs_info *i);
+/* Racine montree, ou racine d'un volume du conteneur : ni suppression ni changement de nom. */
+int  fs_is_top(const struct fs_vol *v, const struct fs_info *i);
+void fs_now(struct fs_vol *v, uint64_t gmt, int32_t tz);
+int  fs_sync(struct fs_vol *v);
+int  fs_is_dirty(const struct fs_vol *v);
+int  fs_unchanged(struct fs_vol *v);
+int  fs_create(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len, int isdir, struct fs_info *out);
+int  fs_remove(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len);
+int  fs_rename(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
+               const struct fs_info *to, const uint16_t *nname, uint32_t nlen, int replace);
+/* Signale au disque tout l'espace libre (TRIM) ; HFSP_E_UNSUPPORTED si le disque ne connait pas cette demande. */
+int  fs_trim(struct fs_vol *v, uint64_t *bytes);
+/* Defragmentation, un morceau a la fois : voir hfsp_gather. Met *i a jour ;
+ * les plages sont a relire, meme apres un echec. */
+int  fs_gather(struct fs_vol *v, struct fs_info *i, struct hfsp_gather *g);
+/* Lien physique : un nom de plus pour ce fichier, dans le meme volume. */
+int  fs_link(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
+             const struct fs_info *to, const uint16_t *nname, uint32_t nlen);
+/* Mettent *i a jour ; les plages (fs_map_file) sont a relire ensuite. */
+int  fs_reserve(struct fs_vol *v, struct fs_info *i, uint64_t bytes);
+int  fs_set_size(struct fs_vol *v, struct fs_info *i, uint64_t size, int keep_blocks);
+/* Donne au fichier ses propres blocs entre from et to (trous et blocs partages d'APFS), dans
+ * la limite des blocs reserves. Peut deplacer des donnees : le cache doit etre ecrit avant. */
+int  fs_own(struct fs_vol *v, struct fs_info *i, uint64_t from, uint64_t to);
+/* mask : HFSP_SET_* ; prend create, modify, access, locked, invisible dans *i. */
+int  fs_set_info(struct fs_vol *v, const struct fs_info *i, uint32_t mask);
+int  fs_set_label(struct fs_vol *v, const uint16_t *name, uint32_t len);
+#endif

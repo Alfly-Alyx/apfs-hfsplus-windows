@@ -1,0 +1,88 @@
+# APFS & HFS+ for Windows
+
+English | [Français](README.fr.md)
+
+Windows 10/11 (x64) kernel driver for APFS, HFS+, HFSX and HFS: read, write, repair, TRIM, defragmentation, automatic
+mounting, and formatting through VolFormat. GPL-2.0-only licence. Trial version: see Limits.
+Structure based on Ext4Fsd; Unicode tables adapted from Linux (`fs/hfsplus`).
+
+- `core/`: reading, writing and journal, without system calls (also compiled on Linux for the tests).
+- `driver/`: the driver. `HKLM\SYSTEM\CurrentControlSet\Services\apfshfsd\Parameters`, `ReadOnly` = 1 (DWORD): nothing is written.
+- `format/`: `apfshfs-format.dll`, library for VolFormat; `format/volformat/` comes from VolFormat (MIT); `format/apfs/` comes from apfsprogs (mkapfs, GPL-2.0).
+- `outils/`: `apfshfs-disk.exe` (maintenance) and the chkdsk DLLs; `setup/`: installer.
+- `tests/`: disk images, simulated failures, and a complete test on Windows (`tests/github`, `tests/vm`).
+
+Build: `./build.sh` (clang, mingw-w64); `ESSAI=1` adds traces and test settings, do not distribute that build.
+Test on Windows: `tests/github/lancer.sh KIT_DIRECTORY` pushes only a kit to the `essais` branch, which starts one GitHub
+`windows-2022` machine (about 2 minutes; twice that is counted).
+
+## Format
+Formatting goes through [VolFormat](https://github.com/Alfly-Alyx/VolFormat). `apfshfs-format.dll` adds APFS, APFS case-sensitive,
+HFS+, HFS+ journaled, HFSX, HFSX journaled and HFS to it.
+To add a format: one function that creates it, one that reads it back, and one line in `Formats[]`.
+
+## Maintenance: apfshfs-disk.exe
+`apfshfs-disk X:` chooses by itself: TRIM on an SSD, defragmentation on a hard disk. `/A` analyses, `/D` defragments, `/L` trims,
+`/C` checks without writing anything, `/F` repairs, `/V` gives details, `/AUTO` handles all our volumes. Messages in English, or in French on a French Windows.
+
+Stable exit codes: 0 done or nothing to do; 1 done, all errors fixed or a few files failed; 2 volume of another format, nothing
+written; 3 not done or not finished; 4 an optimization is already running on this disk (0 with `/AUTO`); 87 unknown option.
+An optimization holds `Global\VolFormatOptimize-Disk<number>`, a rule shared with the other VolFormat drivers. The Windows
+`defrag.exe` does not know it and refuses our volumes.
+
+The scheduled task `\APFS-HFS+\Optimisation` runs `/AUTO` with the settings of the Windows one (`ScheduledDefrag`), and does
+nothing when that one is disabled: TRIM once a month on an SSD, defragmentation from 10 % on a hard disk.
+Clones, snapshots and links stay intact: a file that shares its blocks is not moved.
+
+## chkdsk
+`uapfs.dll`, `uhfs+.dll` and `uhfs.dll` export `ChkdskEx`, each for one format only; on any other volume they write nothing.
+`chkdsk` reaches them through the common `uraw.dll` of VolFormat, which this project does not install. `/f` repairs, `/x` dismounts first. That module is not published yet.
+
+The installer also registers `apfshfs-disk.exe` for the optional common `defrag.com` of VolFormat (draft, not published yet).
+
+## Install
+`setup/apfshfs.nsi` (NSIS) produces `ApfsHfs-setup.exe` (`/S`: silent, English or French). It installs the driver and
+then, if VolFormat is missing, runs `setup/volformat.ps1`: it downloads `VolFormat-setup.exe` of one fixed version published on
+GitHub, compares it with the SHA-256 written in the script (`$version`, `$attendu`), and installs it silently. The formats are
+added to VolFormat only if it is present at the end. Without a connection, or if the hash differs, the driver is installed
+alone. Uninstalling leaves VolFormat in place.
+The driver starts with Windows, but not in safe mode: if startup fails, uninstall the driver there.
+
+## Journal
+A journaled HFS+ volume uses Apple's journal. The others (HFS, HFS+ without a journal) get a journal of ours, in free blocks,
+described in the last sector of the volume (`OHFPLOG1`) and removed on eject. Only this driver can read it: after an unsafe
+removal, plug the disk back in here first.
+APFS has no journal: each commit writes a new checkpoint, and the previous one stays valid until then.
+
+## Limits
+- Tested only on Windows Server 2022 and on disk images: not on Windows 10 or 11, a real disk, or with a Mac.
+- APFS not supported: encrypted (FileVault) and sealed (macOS system) volumes, Fusion drives. They are left untouched: nothing is written
+  to them. A container with several volumes appears as one letter, with one folder per volume.
+- APFS volume with snapshots: it can be written and repaired, and what the snapshots keep is never changed. If the description of
+  the snapshots itself is damaged, the volume is only checked, not repaired.
+- HFS+ volume not cleanly unmounted and without a usable journal: read-only until it is repaired (`apfshfs-disk X: /F`).
+- An HFS wrapper that contains an HFS+ volume: check only.
+- Finder aliases work like symbolic links when their target is on the same volume, even if it was moved or renamed. An alias to another
+  volume or to a server stays an ordinary file, because Windows cannot tell which drive it means. Windows cannot create aliases, and
+  copying an alias with Explorer copies its target.
+- Files compressed by macOS are read as they are. Opening one for writing turns it into an ordinary file with the same content, as on a Mac; it then takes its full size on the disk.
+- `cmd.exe` keeps `mklink /J` and `mklink /H` for NTFS; PowerShell `New-Item` creates junctions and hard links.
+- The installer knows a single version of VolFormat (1.0.1): to change it, update `$version` and `$attendu`.
+- Built with mingw-w64, not with Microsoft's WDK; test signature only.
+
+## Authors of the reused code
+- Ernesto A. Fernández: APFS formatting (`format/apfs/`, from apfsprogs `mkapfs`) and the APFS Unicode tables (from linux-apfs-rw).
+- Apple Inc. (LZFSE and LZVN) and Ernesto A. Fernández (LZBITMAP): decompression of files compressed by macOS (`core/lzfse/`, from linux-apfs-rw).
+- Brad Boyer, Roman Zippel and the other developers of Linux `fs/hfsplus`: the HFS+ Unicode tables.
+- VolFormat contributors: three files that connect the driver to VolFormat (`format/volformat/`).
+- Matt Wu, Bo Brantén and the other authors of Ext4Fsd: the structure of the driver follows theirs; no code was copied.
+
+Exact notices and licences: [NOTICE.txt](NOTICE.txt).
+
+## Contribute
+This project is open source. You may reuse it, modify it and share it. If possible, propose your changes here, with an issue
+or a pull request, so that everyone benefits.
+
+Copyright (c) 2026 APFS & HFS+ for Windows contributors. Licence: GPL-2.0-only ([LICENSE](LICENSE)). The authors of the code this project builds on are listed in [NOTICE.txt](NOTICE.txt).
+
+Independent project, not affiliated with or endorsed by Apple Inc. Apple, Mac, macOS, Finder and FileVault are trademarks of Apple Inc.
