@@ -142,6 +142,7 @@ VOID HfspPurge(PHFSP_VCB Vcb)
     while (Fcb) {
         if (Fcb->Section.ImageSectionObject) MmFlushImageSection(&Fcb->Section, MmFlushForWrite);
         if (Fcb->Section.DataSectionObject) CcPurgeCacheSection(&Fcb->Section, NULL, 0, FALSE);
+        if (Fcb->Section.DataSectionObject) (VOID)MmForceSectionClosed(&Fcb->Section, TRUE);
         l = Fcb->Link.Flink;
         Next = NULL;
         if (Vcb->Dead) Fcb->Dirty = 0;
@@ -438,22 +439,42 @@ static NTSTATUS GiveState(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     return STATUS_SUCCESS;
 }
 
+/* Prend Global.Lock et Vcb.Lock, refuse les ecritures (Closing) et vide tout. Allowed : ce que le demandeur a lui-meme d'ouvert. Apres des
+ * ecritures, Windows garde encore un moment les fichiers que les programmes ont fermes : lui laisser le temps de les rendre, sinon le volume
+ * parait utilise. Vcb.Dead, Vcb.LockFile et Vcb.Refs restent a verifier. */
+static VOID HoldQuiet(PHFSP_VCB Vcb, LONG Allowed)
+{
+    ULONG i;
+    for (i = 0; ; i++) {
+        LockIdle(Vcb);
+        if (Vcb->Magic != VCB_MAGIC) return;
+        ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
+        if (Vcb->Dead || Vcb->LockFile) return;
+        HfspSetClosing(Vcb, TRUE);
+        (VOID)HfspFlushVolume(Vcb, TRUE);
+        HfspPurge(Vcb);
+        if (Vcb->Refs <= Allowed || Vcb->Handles > Allowed || i == 4) return;
+        HfspSetClosing(Vcb, FALSE);     /* entre deux essais, les programmes continuent */
+        ExReleaseResourceLite(&Vcb->Lock);
+        ExReleaseResourceLite(&Global.Lock);
+        (VOID)CcWaitForCurrentLazyWriterActivity();
+    }
+}
+
 /* Le demandeur est le seul a avoir quelque chose d'ouvert : comme un verrouillage suivi d'un demontage. */
 static NTSTATUS CloseAgain(PHFSP_VCB Vcb, PIO_STACK_LOCATION Sp)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     FsRtlNotifyVolumeEvent(Sp->FileObject, FSRTL_VOLUME_LOCK);      /* l'Explorateur ferme ses dossiers ; hors de tout verrou */
-    LockIdle(Vcb);
-    ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
+    HoldQuiet(Vcb, 1);
     if (Vcb->Dead) Status = STATUS_VOLUME_DISMOUNTED;
-    else if (!State(Vcb).Unlocked) Status = STATUS_INVALID_PARAMETER;
+    else if (Vcb->LockFile) Status = STATUS_ACCESS_DENIED;
     else {
-        HfspSetClosing(Vcb, TRUE);
-        Status = HfspFlushVolume(Vcb, TRUE);
-        HfspPurge(Vcb);
-        if (Vcb->LockFile || Vcb->Handles > 1 || Vcb->Refs > 1) Status = STATUS_ACCESS_DENIED;
+        if (!State(Vcb).Unlocked) Status = STATUS_INVALID_PARAMETER;
+        else if (Vcb->Handles > 1 || Vcb->Refs > 1) Status = STATUS_ACCESS_DENIED;
+        else Status = HfspFlushVolume(Vcb, TRUE);
         if (NT_SUCCESS(Status)) { HfspEndWrites(Vcb); HfspKill(Vcb, TRUE); }
-        else if (!Vcb->LockFile) HfspSetClosing(Vcb, FALSE);
+        else HfspSetClosing(Vcb, FALSE);
     }
     ExReleaseResourceLite(&Vcb->Lock);
     ExReleaseResourceLite(&Global.Lock);
@@ -502,8 +523,11 @@ static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Code == FSCTL_LOCK_VOLUME) FsRtlNotifyVolumeEvent(Sp->FileObject, FSRTL_VOLUME_LOCK);
     if (Code == FSCTL_DISMOUNT_VOLUME) FsRtlNotifyVolumeEvent(Sp->FileObject, FSRTL_VOLUME_DISMOUNT);
 
-    LockIdle(Vcb);
-    ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
+    if (Code == FSCTL_LOCK_VOLUME) HoldQuiet(Vcb, 1);
+    else {
+        LockIdle(Vcb);
+        ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
+    }
     Status = STATUS_SUCCESS;
     if (Code == FSCTL_UNLOCK_VOLUME) {
         if (Vcb->LockFile != Sp->FileObject) Status = STATUS_NOT_LOCKED;
@@ -518,9 +542,6 @@ static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
     } else if (Vcb->Dead) {
         Status = STATUS_VOLUME_DISMOUNTED;
     } else if (Code == FSCTL_LOCK_VOLUME) {
-        HfspSetClosing(Vcb, TRUE);
-        (VOID)HfspFlushVolume(Vcb, TRUE);
-        HfspPurge(Vcb);
         if (Vcb->LockFile || Vcb->Handles > 1 || Vcb->Refs > 1) Status = STATUS_ACCESS_DENIED;
         if (!NT_SUCCESS(Status) && !Vcb->LockFile) HfspSetClosing(Vcb, FALSE);
 #ifdef HFSP_ESSAI
@@ -577,16 +598,12 @@ NTSTATUS HfspPnp(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp, HFSP_CTX *
     PHFSP_VCB Vcb = Dev->DeviceExtension;
     NTSTATUS Status;
 
-    if (Sp->MinorFunction == IRP_MN_QUERY_REMOVE_DEVICE) LockIdle(Vcb);
+    if (Sp->MinorFunction == IRP_MN_QUERY_REMOVE_DEVICE) HoldQuiet(Vcb, 0);
     else ExAcquireResourceExclusiveLite(&Global.Lock, TRUE);
     if (Vcb->Magic != VCB_MAGIC) { ExReleaseResourceLite(&Global.Lock); return STATUS_INVALID_PARAMETER; }
 
     switch (Sp->MinorFunction) {
     case IRP_MN_QUERY_REMOVE_DEVICE:
-        ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
-        HfspSetClosing(Vcb, TRUE);
-        (VOID)HfspFlushVolume(Vcb, TRUE);
-        HfspPurge(Vcb);
         /* Un volume verrouille par le demandeur de l'ejection garde un seul objet ouvert. */
         if (Vcb->Refs > (Vcb->LockFile ? 1 : 0)) {
             Status = STATUS_ACCESS_DENIED;

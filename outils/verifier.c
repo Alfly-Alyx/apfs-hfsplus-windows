@@ -178,6 +178,12 @@ static BOOL Lock(HANDLE h)
     return TRUE;
 }
 
+static BOOL ReadOnly(HANDLE h)
+{
+    DWORD Flags;
+    return GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, &Flags, NULL, 0) && (Flags & FILE_READ_ONLY_VOLUME);
+}
+
 /* Un volume chiffre et deverrouille : ses cles, pour le lire directement puis le rouvrir ensuite. Elles ne quittent pas la memoire. */
 #define KEYS 100
 typedef struct { HFSP_UNLOCK Head; HFSP_KEY Key[KEYS]; } KEYRING;
@@ -331,7 +337,7 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
             d.Handle = Open(Device, Fix);
             if (d.Handle == INVALID_HANDLE_VALUE) { d.Error = GetLastError(); goto out; }
             if (!Lock(d.Handle)) { Status = VERIFY_BUSY; goto out; }
-        } else if (Fix || !wcsstr(Device, L"ShadowCopy")) {     /* une copie instantanee ne change pas : inutile de la verrouiller */
+        } else if (Fix || (!wcsstr(Device, L"ShadowCopy") && !ReadOnly(d.Handle))) {     /* ce qui ne change pas se lit sans verrou */
             Status = VERIFY_BUSY;
             goto out;
         }

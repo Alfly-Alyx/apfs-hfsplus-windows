@@ -31,7 +31,7 @@ static inline int bitlocker_where(const uint8_t *first, uint64_t size, uint64_t 
     if (!at) return 0;
     for (i = 0; i < 3; i++) {
         where[i] = bl_le(first + at + 8 * i, 8);
-        if (!where[i] || where[i] % 4096 || where[i] >= size || size - where[i] < BITLOCKER_AREA) return 0;
+        if (!where[i] || where[i] % 512 || where[i] >= size || size - where[i] < BITLOCKER_AREA) return 0;
     }
     return 1;
 }
