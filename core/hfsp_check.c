@@ -1103,10 +1103,11 @@ static int special(struct ck *c, struct exts *x, const struct hfsp_fork *f, uint
     return e;
 }
 
-/* Blocs des deux en-tetes du volume. */
+/* Blocs des deux en-tetes du volume. Le dernier bloc est toujours pris, meme si la partition est plus grande que le volume et que la
+ * copie de secours est plus loin : c'est la regle d'Apple, et la partition peut reprendre sa taille. */
 static void claim_ends(struct ck *c)
 {
-    uint64_t bs = c->v.block_size, end = c->v.base ? c->v.total_blocks * bs : c->v.part_size;
+    uint64_t bs = c->v.block_size, end = c->v.total_blocks * bs;
     uint32_t i;
     for (i = 0; i < c->v.total_blocks && i * bs < 1536; i++) set(c->used, i);
     for (i = c->v.total_blocks; i && i * bs > end - 1024; i--) set(c->used, i - 1);
@@ -1136,6 +1137,10 @@ static int check_all(struct ck *c)
     if (!c->used || !c->old) return HFSP_E_NOMEM;
     if (!c->alt && !(v->plain ? h[0x0a] & 1 : be32(h + 4) >> 8 & 1) && !(v->w && v->w->trusted)) { if (c->settled) c->need = 1; else bad(c, "Le volume n'a pas ete ferme proprement."); }
     if (!v->plain && be32(h + 4) >> 11 & 1) bad(c, "Le volume est marque comme abime.");
+    if (!v->plain && !v->base && !c->alt && v->total_blocks * (uint64_t)v->block_size > v->part_size - 1024) {
+        uint8_t a[512];
+        if (hi_read(v, v->part_size - 1024, a, 512) || !hfs_head_ok(a, v->part_size)) bad(c, "Copie de secours de l'en-tete illisible.");
+    }
     if (v->journaled && !v->w && !c->alt && !memcmp(h + 8, "HFSJ", 4)) { bad(c, "Journal illisible : le volume n'en aura plus."); c->no_journal = 1; }
 
     /* arbres : celui des extents d'abord, il decrit la suite des deux autres */

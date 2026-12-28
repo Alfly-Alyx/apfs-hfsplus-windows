@@ -2321,6 +2321,25 @@ static __attribute__((noinline)) int load_state(struct hfsp_vol *v)
     return e;
 }
 
+/* Les derniers 1024 octets sont a la copie de secours et a notre journal. S'ils sont dans un bloc libre, ou qu'autre chose y est ecrit
+ * (partition agrandie, volume mal repare, partition remise a sa taille), un fichier peut les tenir : a reparer d'abord. */
+static int end_ours(struct hfsp_vol *v)
+{
+    uint32_t bs = v->block_size, last = v->total_blocks - 1, s, n;
+    uint8_t *a = v->w->nb;
+    int out = (uint64_t)v->total_blocks * bs <= v->part_size - 1024, e = HFSP_OK;
+    if (bs == 512 && last) last--;
+    if (!out) {
+        e = bm_find(v, last, v->total_blocks, 1, 0, &s, &n);
+        if (!e && n) e = HFSP_E_CORRUPT;
+    }
+    if (!e) e = hi_read(v, v->part_size - 1024, a, 512);
+    if (e || (be16(a) == 0x482b && be16(a + 2) == 4) || (be16(a) == 0x4858 && be16(a + 2) == 5)) return e;
+    if (!out) return HFSP_E_CORRUPT;
+    v->w->st.alt = 1;           /* apres le volume, a personne : la copie y sera ecrite avec l'en-tete */
+    return HFSP_OK;
+}
+
 int hfsp_rw_begin(struct hfsp_vol *v, uint32_t sector, uint32_t now_gmt, uint32_t now_local)
 {
     struct hfsp_w *w;
@@ -2338,6 +2357,7 @@ int hfsp_rw_begin(struct hfsp_vol *v, uint32_t sector, uint32_t now_gmt, uint32_
     if (!w->bm) w->bm = v->ops->alloc(v->ctx, w->ps);
     if (!w->io || !w->nb || !w->bm) return HFSP_E_NOMEM;
     e = load_state(v);
+    if (!e && !v->plain) e = end_ours(v);
     if (!e && !v->journaled) e = pick_log(v);
     if (!e) e = hi_log_begin(v);
     if (e) return e;
