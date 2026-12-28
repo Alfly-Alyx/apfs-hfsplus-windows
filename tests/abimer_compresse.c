@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Fichiers compresses abimes, puis repares (core/pack_check.c), avec coupures pendant la reparation.
- *   abimer_compresse IMAGE GRAINE [COUPURES]      IMAGE : volume APFS ou HFS+ vide ; resultat dans IMAGE.rep
+ *   abimer_compresse IMAGE GRAINE [COUPURES]      IMAGE : volume APFS ou HFS+ vide ; resultats : IMAGE.abime, IMAGE.rep, et IMAGE.txt
+ * (nom, taille et somme Adler-32 de chaque fichier attendu apres reparation, pour l'essai Windows ; -1 : inconnu d'avance).
  * Chaque fichier subit un degat different ; le contenu attendu ensuite est connu, morceaux perdus compris.
  */
 #include <stdio.h>
@@ -191,6 +192,14 @@ int main(int a, char **g)
     if ((e = trees(0))) printf("arbres sans degat : %d\n", e);
     bad = damage(); damage_flags(); fs_unmount(&v);
     memcpy(b0, d, sz);
+    snprintf(n, sizeof(n), "%s.abime", g[1]); f = fopen(n, "wb"); fwrite(d, 1, sz, f); fclose(f);
+    snprintf(n, sizeof(n), "%s.txt", g[1]); f = fopen(n, "wb");
+    for (i = 0; i < TOURS * N; i++) {
+        uint32_t x = 1, y = 0; uint64_t q;
+        for (q = 0; q < want[i].size; q++) { x = (x + want[i].b[q]) % 65521; y = (y + x) % 65521; }
+        fprintf(f, "%s%d %lld %u\n", nom[i % N], i / N, i % N == INCONNUE || want[i].lost < 0 ? -1ll : (long long)want[i].size, y << 16 | x);
+    }
+    fclose(f);
     if (v.type == FS_APFS) { printf("arbres : %d\n", trees(0)); logging = 1; mute = 1; if ((e = trees(1))) DIE("arbres %d", e); mute = 0; logging = 0; }
     else if ((e = trees(0))) DIE("arbres avant : %d", e);
     { uint8_t *b1 = malloc(sz); memcpy(b1, d, sz); mute = getenv("DIRE") == NULL;

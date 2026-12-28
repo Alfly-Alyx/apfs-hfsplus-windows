@@ -184,6 +184,30 @@ Voir 'ne dit pas savoir compresser' { [Pr]::Peut('S:\') } 'False'
 [IO.File]::WriteAllBytes('S:\a.log', [Pr]::Texte(50000, 1)); Compact @('/c', 'S:\a.log'); Voir 'refus' { [Pr]::Mettre('S:\a.log', 1) } 'erreur 1'
 Disque 'v9' 'detach vdisk' | Out-Null
 
+Note '== reparation de fichiers compresses abimes'
+Add-Type @'
+using System.IO;
+public static class Somme { public static string De(string f) { uint a = 1, b = 0; long n = 0; foreach (byte c in File.ReadAllBytes(f)) { a = (a + c) % 65521; b = (b + a) % 65521; n++; } return n + " " + (b << 16 | a); } }
+'@
+tar -xf "$Kit\presse.tgz" -C C:\essai      # A : APFS, H : HFS+ ; chaque fichier a un degat different (abimer_compresse.c)
+$deja = [IO.DriveInfo]::GetDrives().Name; Disque 'presse' 'attach vdisk' | Out-Null; Start-Sleep 5
+$neufs = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -notin $deja }); Voir 'deux volumes abimes montes' { $neufs.Count } 2
+foreach ($x in $neufs) {
+    $r = $x.Name.Substring(0, 2); $q = if ($x.DriveFormat -like 'APFS*') { 'A' } else { 'H' }; Note "-- $r $($x.DriveFormat)"
+    $prevus = Get-Content "C:\essai\$q.txt" | ForEach-Object { , ($_ -split ' ') } | Where-Object { $_[1] -ne '-1' }
+    function Faux { @($prevus | Where-Object { $w = $_; try { $s = [Somme]::De("$r\$($w[0])") } catch { $s = 'illisible' }; $s -ne "$($w[1]) $($w[2])" } | ForEach-Object { $_[0] }) }
+    $avant = Faux; Note "   avant : $($avant.Count) fichiers illisibles ou faux sur $($prevus.Count) : $avant"; Voir 'les degats se voient' { $avant.Count -gt 5 }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    Voir 'Windows est prevenu' { [Cle]::Sale($r) } '1'
+    Lancer "$Kit\apfshfs-disk.exe" "$r /C"; Voir 'anomalies vues' { $script:code } 3
+    Lancer "$Kit\apfshfs-disk.exe" "$r /F"; Voir 'anomalies corrigees' { $script:code } 1
+    Lancer "$Kit\apfshfs-disk.exe" "$r /C"; Voir 'plus d anomalie' { $script:code } 0
+    Voir 'contenu attendu partout' { "$(Faux)" } ''
+    Voir 'plus rien a annoncer' { [Cle]::Sale($r) } '0'
+    $f = "$r\$($prevus[0][0])"; $a = [IO.File]::ReadAllBytes($f); [IO.File]::AppendAllText($f, 'suite'); Voir 'un fichier repare s ecrit' { [Pr]::Egal($f, $a + [Text.Encoding]::ASCII.GetBytes('suite')) } 'egal'
+}
+Disque 'presse' 'detach vdisk' | Out-Null
+
 Note '== disques pour macOS'
 foreach ($i in 1, 2) {      # petits : le journal doit rester court
     $fs = 'APFS', 'HFS+' | Select-Object -Index ($i - 1); $p = 'TU'[$i - 1]

@@ -16,7 +16,7 @@ jobs:
         essai: [essai.ps1]          # lancer.sh met ici la liste de SCRIPT : une machine par essai
         machine: [windows-2022]     # et celle de MACHINES
     runs-on: ${{ matrix.machine }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Essai
