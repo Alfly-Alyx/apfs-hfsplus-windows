@@ -451,7 +451,7 @@ int cs_open(struct cs_vol *c, const struct hfsp_ops *ops, void *ctx, uint64_t pa
     if (!w) return HFSP_E_NOMEM;
     e = ops->read(ctx, 0, w->head, 512);
     if (!e && !cs_head_ok(w->head)) {
-        e = ops->read(ctx, part_size - 4096, w->head, 512);         /* sa copie */
+        e = ops->read(ctx, part_size - 512, w->head, 512);          /* sa copie : les 512 derniers octets */
         if (!e && !cs_head_ok(w->head)) e = HFSP_E_NOTHFS;
     }
     if (!e) {

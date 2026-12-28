@@ -194,7 +194,7 @@ static int create(const char *in, const char *out, const char *pass, uint32_t n,
     b = d; put16(b + 8, 1); put16(b + 10, 0x10); put32(b + 48, 512); put64(b + 64, size); memcpy(b + 88, "CS", 2); put32(b + 90, 1); put16(b + 94, 4);
     put32(b + 96, BS); put32(b + 100, META * BS); for (i = 0; i < 4; i++) put64(b + 104 + 8 * i, copy[i]);
     put32(b + 168, 16); put32(b + 172, 2); memcpy(b + 176, hkey, 16); memcpy(b + 304, pv, 16); memcpy(b + 320, vg, 16);
-    seal(b, 512); memcpy(d + (total - 1) * BS, b, 512);
+    seal(b, 512); memcpy(d + size - 512, b, 512);
     if (!strcmp(what, "tete")) b[70] ^= 1;
     if (*pass) {
         sha256_begin(&h); sha256_add(&h, master, 16); sha256_add(&h, family, 16); sha256_end(&h, dig);
