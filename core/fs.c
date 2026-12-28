@@ -158,61 +158,78 @@ static int mount_hfsp(struct fs_vol *v)
     return HFSP_OK;
 }
 
-/* Volume reconnu par la reparation (memes signatures que outils/verifier.c), mais dont le montage a echoue. */
-static int mount_broken(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+/* Le montage a echoue. Seulement si la reparation sait ouvrir ce volume, et si plus d'un signe le dit a nous : un en-tete juste et sa
+ * copie, ou un en-tete et le type de la partition. */
+static int mount_broken(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size, int kind, enum part_type type)
 {
     static const uint16_t names[3][5] = { { 'A', 'P', 'F', 'S', 0 }, { 'H', 'F', 'S', '+', 0 }, { 'H', 'F', 'S', 0 } };
-    uint8_t b[512];
+    uint8_t *b;
     uint32_t k;
-    int e, kind;
+    int e, strange = v->type == FS_HFSP && v->u.h.strange;
     memset(v, 0, sizeof(*v));
-    e = ops->read(ctx, 0, b, sizeof(b));
-    if (e) return e;
-    if (!memcmp(b + 32, "NXSB", 4)) {
-        kind = 0;
-        memcpy(v->uuid, b + 72, 8);
+    if (type == PART_OTHER || strange || part_size < 4096) return HFSP_E_NOTHFS;
+    b = ops->alloc(ctx, 1024);
+    if (!b) return HFSP_E_NOMEM;
+    memset(b, 0, 1024);
+    if (kind == KIND_APFS) {
+        e = apfs_plausible(ops, ctx, part_size, type == PART_OURS, b);
+        memcpy(v->uuid, b, 8);
+        if (!e) e = ops->read(ctx, 0, b, 512);
     } else {
-        e = ops->read(ctx, 1024, b, sizeof(b));
-        if (e) return e;
-        if (!memcmp(b, "H+\0\4", 4) || !memcmp(b, "HX\0\5", 4)) { kind = 1; memcpy(v->uuid, b + 104, 8); }
-        else if (memcmp(b, "BD", 2) || !memcmp(b + 124, "HX", 2)) return HFSP_E_CORRUPT;
-        else kind = memcmp(b + 124, "H+", 2) ? 2 : 1;
-        /* Deux octets de signature ne suffisent pas pour HFS simple : la taille des blocs et le nom doivent etre plausibles. */
-        if (kind == 2 && ((b[20] | b[21] | b[22] | b[23]) == 0 || (b[22] & 1) || b[23] || !(b[18] | b[19]) || !b[36] || b[36] > 27))
-            return HFSP_E_CORRUPT;
+        int main_ok, copy_ok, same;
+        e = ops->read(ctx, 1024, b, 512);
+        if (!e) e = ops->read(ctx, part_size - 1024, b + 512, 512);
+        main_ok = hfs_head_ok(b, part_size); copy_ok = hfs_head_ok(b + 512, part_size);
+        /* Date de creation, taille et nombre des blocs : ils ne changent pas. */
+        same = kind == KIND_HFS ? !memcmp(b + 2, b + 514, 4) && !memcmp(b + 18, b + 530, 6)
+                                : !memcmp(b, b + 512, 4) && !memcmp(b + 16, b + 528, 4) && !memcmp(b + 40, b + 552, 8);
+        if (!e && (kind == KIND_WRAPPED || (type == PART_OURS ? !main_ok && !copy_ok : !main_ok || !copy_ok || !same))) e = HFSP_E_NOTHFS;
+        if (!e && kind == KIND_HFSP) {
+            if (be32(b + 4) & HFSP_ATTR_UNKNOWN) e = HFSP_E_NOTHFS;
+            memcpy(v->uuid, b + 104, 8);
+        }
     }
-    v->type = kind ? FS_HFSP : FS_APFS;
-    v->u.h.plain = kind == 2;
-    v->fsname = names[kind];
+    v->type = kind == KIND_APFS ? FS_APFS : FS_HFSP;
+    v->u.h.plain = kind == KIND_HFS;
+    v->fsname = names[kind == KIND_APFS ? 0 : kind == KIND_HFSP ? 1 : 2];
     v->block_size = 4096; v->total_blocks = part_size / 4096;
-    for (k = 0; k < sizeof(b); k++) v->stamp = (v->stamp ^ b[k]) * 0x100000001b3ull;
+    for (k = 0; k < 512; k++) v->stamp = (v->stamp ^ b[k]) * 0x100000001b3ull;
     v->broken = v->damaged = 1;
-    v->root.id = v->root.parent = kind ? HFSP_ROOT_CNID : APFS_ROOT_ID;
+    v->root.id = v->root.parent = kind == KIND_APFS ? APFS_ROOT_ID : HFSP_ROOT_CNID;
     v->root.kind = HFSP_DIR; v->root.links = 1; v->root.root = 1;
-    return HFSP_OK;
+    ops->free(ctx, b);
+    return e;
 }
 
-static int mount_any(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+static int mount_any(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size, int kind)
 {
     int e;
-    memset(v, 0, sizeof(*v));
-    e = hfsp_mount(&v->u.h, ops, ctx, part_size);
-    if (!e) {
-        e = mount_hfsp(v);
-    } else if (e == HFSP_E_NOTHFS) {
-        e = apfs_mount(&v->u.a, ops, ctx, part_size);
-        if (e) return e;
-        e = mount_apfs(v);
-    } else return e;
+    v->type = kind == KIND_APFS ? FS_APFS : FS_HFSP;
+    e = kind == KIND_APFS ? apfs_mount(&v->u.a, ops, ctx, part_size) : hfsp_mount(&v->u.h, ops, ctx, part_size);
+    if (e) return e;
+    e = kind == KIND_APFS ? mount_apfs(v) : mount_hfsp(v);
     if (e) fs_unmount(v);
     return e;
 }
 
-int fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+int fs_mount_part(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size, enum part_type type)
 {
-    int e = mount_any(v, ops, ctx, part_size);
-    return e == HFSP_E_CORRUPT || e == HFSP_E_NOTFOUND ? mount_broken(v, ops, ctx, part_size) : e;
+    int kind, e;
+    memset(v, 0, sizeof(*v));
+    if (type == PART_FOREIGN) return HFSP_E_NOTHFS;
+    e = recognize(ops, ctx, part_size, &kind);
+    if (e) return e;
+    if (kind == KIND_NONE) return HFSP_E_NOTHFS;
+    e = mount_any(v, ops, ctx, part_size, kind);
+    if (e == HFSP_E_CORRUPT || e == HFSP_E_NOTFOUND) return mount_broken(v, ops, ctx, part_size, kind, type);
+    if (e) return e;
+    /* HFS+ dans une enveloppe : la reparation ne sait pas la corriger. */
+    v->hands_off = type == PART_OTHER || kind == KIND_WRAPPED || (v->type == FS_APFS ? apfs_hands_off(&v->u.a) : v->u.h.strange);
+    return HFSP_OK;
 }
+
+int fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+{ return fs_mount_part(v, ops, ctx, part_size, PART_UNKNOWN); }
 
 void fs_unmount(struct fs_vol *v)
 {

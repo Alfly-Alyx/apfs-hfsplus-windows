@@ -9,6 +9,7 @@
 #define FS_H
 #include "hfsp.h"
 #include "apfs.h"
+#include "recognize.h"
 
 #define FS_NAME_MAX HFSP_NAME_MAX
 #define FS_HOLE     APFS_HOLE
@@ -50,12 +51,16 @@ struct fs_vol {
                                  * controle ne compte pas, ni un volume chiffre, scelle ou inconnu. */
     uint8_t broken;             /* reconnu mais illisible : racine sans contenu, toute lecture rend HFSP_E_CORRUPT. Sert a annoncer le
                                  * volume a Windows, qui propose alors de le reparer. */
+    uint8_t hands_off;          /* unclean et damaged ne doivent rien annoncer : fonction inconnue, reparation impossible, ou partition
+                                 * d'un autre type. La reparation serait inutile, ou detruirait des donnees. */
     uint8_t writable;           /* fs_rw_begin a reussi */
     int32_t tz;                 /* HFS simple : heure locale - GMT, en secondes */
     struct fs_info root;
 };
 
-int  fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size);
+/* HFSP_E_NOTHFS : pas a nous, ou plus a nous, ou trop peu de signes pour l'affirmer (voir recognize.h). */
+int  fs_mount_part(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size, enum part_type type);
+int  fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size);     /* PART_UNKNOWN */
 void fs_unmount(struct fs_vol *v);
 int  fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
                struct fs_info *out, uint16_t *real, uint16_t *real_len);

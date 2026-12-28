@@ -136,14 +136,11 @@ static VOID NTAPI Worker(PVOID Context)
         if (Apple) {
             PFILE_OBJECT Fs;
             PDEVICE_OBJECT Top;
-            ULONG i;
             if (NT_SUCCESS(IoGetDeviceObjectPointer(&a->Link, FILE_READ_DATA, &Fs, &Top))) {
                 Ours = Fs->Vpb && Fs->Vpb->DeviceObject && Fs->Vpb->DeviceObject->DriverObject == Global.FsDevice->DriverObject;
                 ObDereferenceObject(Fs);
             }
-            for (i = 0; i < DAMAGED_MAX && !Ours; i++)
-                Ours = InterlockedCompareExchangePointer(&Global.Damaged[i], NULL, Volume) == Volume;
-            Trace(L"monte par nous, ou abime", Ours);
+            Trace(L"monte par nous", Ours);
             if (Ours && a->Kind) Publish(Volume);
             else if (Ours) AskLetter(Volume);
         }

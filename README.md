@@ -42,6 +42,8 @@ Clones, snapshots and links stay intact: a file that shares its blocks is not mo
 When a volume is damaged, Windows can offer "Scan and fix", then "Repair this drive", as it does for its own formats. It asks the driver for the state
 of the volume, then loads "U" + the name of the filesystem + ".dll" from System32: that is why the installer puts the three DLLs there.
 The driver also writes event 55 to the system log, once for each mount. Even a volume that is too damaged to be read is announced this way: its folders give an error, and the repair stays possible.
+
+Nothing is announced, and the repair refuses to write, when the volume uses a feature this driver does not know (encryption, sealed volume, Fusion, external journal, unknown option), or when an old APFS, HFS+ or HFS header is left under something else: Linux RAID or LVM, LUKS, BitLocker, NTFS, FAT, exFAT, ReFS, ext, XFS, Btrfs, F2FS, ZFS, bcache, swap... Such a leftover is not mounted either. Only known signatures and partition types can be recognized this way: before repairing a disk that Windows calls damaged, make sure that it is still an APFS or HFS+ disk.
 VolFormat will use the event to show the question when Windows does not; not in a release yet.
 
 The installer also registers `apfshfs-disk.exe` for the optional common `defrag.com` of VolFormat (draft, not published yet).

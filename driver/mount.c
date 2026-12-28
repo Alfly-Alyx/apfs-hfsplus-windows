@@ -4,12 +4,13 @@
  * reference sur le VPB et ne detruit le volume qu'une fois seul a l'utiliser. */
 #include "hfspfs.h"
 
-/* Un disque reformate en FAT ou NTFS peut garder un ancien en-tete HFS+ ou APFS. */
-static BOOLEAN OtherFs(const UCHAR *b)
+/* Des en-tetes a nous peuvent rester sous un RAID, un LVM... : la table des partitions aide a trancher. */
+static enum part_type PartType(PDEVICE_OBJECT Dev)
 {
-    if (b[510] != 0x55 || b[511] != 0xaa || (b[0] != 0xeb && b[0] != 0xe9)) return FALSE;
-    return RtlEqualMemory(b + 3, "NTFS    ", 8) || RtlEqualMemory(b + 3, "EXFAT   ", 8) ||
-           RtlEqualMemory(b + 54, "FAT", 3) || RtlEqualMemory(b + 82, "FAT32", 5);
+    PARTITION_INFORMATION_EX p;
+    if (!NT_SUCCESS(HfspIoctl(Dev, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0, &p, sizeof(p)))) return PART_UNKNOWN;
+    return p.PartitionStyle == PARTITION_STYLE_GPT ? part_type_gpt((const uint8_t *)&p.Gpt.PartitionType) :
+           p.PartitionStyle == PARTITION_STYLE_MBR ? part_type_mbr(p.Mbr.PartitionType) : PART_UNKNOWN;
 }
 
 static VOID FreeVcbParts(PHFSP_VCB Vcb)
@@ -28,11 +29,9 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
     DISK_GEOMETRY Geo;
     GET_LENGTH_INFORMATION Len;
     PHFSP_VCB Vcb;
-    PUCHAR Boot;
     NTSTATUS Status;
     KIRQL Irql;
     ULONG n;
-    BOOLEAN Other;
     UNREFERENCED_PARAMETER(Irp);
 
     ExAcquireResourceExclusiveLite(&Global.Lock, TRUE);
@@ -45,14 +44,6 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Geo.BytesPerSector < 512 || Geo.BytesPerSector > 65536 || (Geo.BytesPerSector & (Geo.BytesPerSector - 1)) ||
         Len.Length.QuadPart < 4096)
         return STATUS_UNRECOGNIZED_VOLUME;
-
-    Boot = HfspAlloc(512);
-    if (!Boot) return STATUS_INSUFFICIENT_RESOURCES;
-    Status = HfspDiskRead(Target, Geo.BytesPerSector, 0, Boot, 512, TRUE);
-    Other = NT_SUCCESS(Status) && OtherFs(Boot);
-    HfspFree(Boot);
-    if (!NT_SUCCESS(Status)) return Status;
-    if (Other) return STATUS_UNRECOGNIZED_VOLUME;
 
     Status = IoCreateDevice(Global.FsDevice->DriverObject, sizeof(HFSP_VCB), NULL,
                             FILE_DEVICE_DISK_FILE_SYSTEM, 0, FALSE, &Dev);
@@ -85,22 +76,15 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
     if (NT_SUCCESS(Status)) {
         int e;
         Vcb->Checking = TRUE;
-        e = fs_mount(&Vcb->V, &HfspOps, Vcb, Vcb->Size);
+        e = fs_mount_part(&Vcb->V, &HfspOps, Vcb, Vcb->Size, PartType(Target));
         if (!e) {
             Vcb->WriteProtected = !NT_SUCCESS(HfspIoctl(Target, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0));
             HfspProbeDisk(Vcb);
             HfspBeginWrites(Vcb);
         }
         Vcb->Checking = FALSE;
-        if (e) {
-            /* Laisser sa chance a un autre systeme de fichiers, sauf erreur du disque. Abime : comme NTFS, le dire,
-             * sinon Windows croirait le volume vierge et proposerait de le formater. */
-            Status = e == HFSP_E_IO || e == HFSP_E_NOMEM ? HfspStatus(e) : e == HFSP_E_CORRUPT ? STATUS_DISK_CORRUPT_ERROR : STATUS_UNRECOGNIZED_VOLUME;
-            if (e == HFSP_E_CORRUPT) {
-                Global.Damaged[InterlockedIncrement(&Global.NextDamaged) % DAMAGED_MAX] = Vpb->RealDevice;
-                DbgPrint("apfshfsd : volume abime, montage refuse\n");
-            }
-        }
+        /* Laisser sa chance a un autre systeme de fichiers, sauf erreur du disque. */
+        if (e) Status = e == HFSP_E_IO || e == HFSP_E_NOMEM ? HfspStatus(e) : STATUS_UNRECOGNIZED_VOLUME;
     }
     if (!NT_SUCCESS(Status)) {
         FreeVcbParts(Vcb);

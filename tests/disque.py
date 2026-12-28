@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Assemble des images (4 au plus en MBR) en un disque virtuel : disque.py sortie.vhd a.img [b.img ...]
-sortie.vhd : MBR, partitions de type 07. sortie.vhdx : GPT ; "hfs:a.img" ou "apfs:a.img" donne le type d'Apple."""
+sortie.vhd : MBR, partitions de type 07. sortie.vhdx : GPT ; "hfs:a.img" ou "apfs:a.img" donne le type d'Apple, "raid:a.img" celui des RAID de Linux."""
 import os, struct, subprocess, sys, uuid, zlib
 
 TYPES = {"apfs": "7C3457EF-0000-11AA-AA11-00306543ECAC", "hfs": "48465300-0000-11AA-AA11-00306543ECAC",
-         "": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"}
+         "raid": "A19D880F-05FC-4D3B-A006-743F0F84911E", "": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"}
 out, imgs = sys.argv[1], sys.argv[2:]
 gpt = out.endswith(".vhdx")
 kinds = [i.split(":", 1)[0] if ":" in i else "" for i in imgs]

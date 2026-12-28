@@ -100,7 +100,6 @@ typedef struct _HFSP_CCB {
     struct fs_pos Pos;
 } HFSP_CCB, *PHFSP_CCB;
 
-#define DAMAGED_MAX 16
 typedef struct _HFSP_GLOBAL {
     PDEVICE_OBJECT FsDevice;
     ERESOURCE Lock;
@@ -111,8 +110,6 @@ typedef struct _HFSP_GLOBAL {
     WORK_QUEUE_ITEM CloseItem;
     FAST_IO_DISPATCH FastIo;
     CACHE_MANAGER_CALLBACKS Cache;
-    PVOID volatile Damaged[DAMAGED_MAX];    /* derniers volumes a nous mais abimes : compares, jamais utilises */
-    volatile LONG NextDamaged;
     BOOLEAN ReadOnly;               /* Parameters\ReadOnly = 1 */
     BOOLEAN NoTrim;                 /* reglage de Windows : fsutil behavior set DisableDeleteNotify 1 */
 } HFSP_GLOBAL;
@@ -129,7 +126,7 @@ extern HFSP_GLOBAL Global;
 /* IoStatus.Information d'une ouverture refusee par STATUS_FILE_CORRUPT_ERROR : le contenu de ce fichier est en cause, pas le volume. */
 #define HFSP_CONTENT ((ULONG_PTR)0x48465350)
 /* Le volume demande une reparation. */
-#define HfspNeedsRepair(Vcb) ((Vcb)->Damaged || (Vcb)->V.damaged || (Vcb)->V.unclean)
+#define HfspNeedsRepair(Vcb) (!(Vcb)->V.hands_off && ((Vcb)->Damaged || (Vcb)->V.damaged || (Vcb)->V.unclean))
 typedef struct { NTSTATUS Result; } HFSP_CTX;
 
 PVOID HfspAlloc(SIZE_T n);

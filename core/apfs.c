@@ -352,8 +352,8 @@ int ap_omap_find(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid, uint64_t *b
         if (!level) {
             uint32_t flags = le32(r.v);
             if (le64(r.k) != oid || (flags & 1)) return HFSP_E_NOTFOUND;    /* 1 : supprime */
-            if (flags & 4) return HFSP_E_UNSUPPORTED;                       /* 4 : chiffre */
-            if ((flags & 8) || le32(r.v + 4) != c->block_size) return HFSP_E_CORRUPT;
+            if (flags & 12) return HFSP_E_UNSUPPORTED;                      /* 4 : chiffre ; 8 : sans en-tete, volume scelle */
+            if (le32(r.v + 4) != c->block_size) return HFSP_E_CORRUPT;
             *block = le64(r.v + 8);
             if (xid) *xid = le64(r.k + 8);
             return HFSP_OK;
@@ -824,6 +824,8 @@ static int fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid)
     memcpy(f->uuid, b + 240, 16);
     f->fold = (incompat & 1) != 0;
     f->hashed = (incompat & 9) != 0;
+    /* Fonctions sans effet sur la lecture mais inconnues, chiffrement en cours, table des plages a part. */
+    f->strange = le64(b + 48) || le64(b + 976) || le64(b + 1024);
     for (n = 0; n < 256 && b[704 + n]; n++) {}
     if (ap_to_utf16(b + 704, n, APFS_LABEL_MAX, f->label, &f->label_len)) f->label_len = 0;
     /* Chiffre, scelle, ou restauration en cours : contenu non lisible par ce moteur.
@@ -871,6 +873,8 @@ static int open_checkpoint(struct apfs_ct *c, const uint8_t *sb)
     int e;
     c->xid = le64(sb + 16);
     if (inc & ~2ull) return HFSP_E_UNSUPPORTED;     /* Fusion, ou version inconnue */
+    /* Fonctions facultatives, taille du conteneur en cours de changement. */
+    c->strange = le64(sb + 48) || le64(sb + 56) || le64(sb + 1240) || le64(sb + 1256);
     if (max > 100) return HFSP_E_CORRUPT;
     memcpy(c->uuid, sb + 72, 16);
     e = omap_open(c, le64(sb + 160), &c->omap);
@@ -926,6 +930,8 @@ int apfs_mount_below(struct apfs_ct *c, const struct hfsp_ops *ops, void *ctx, u
     for (i = 1; rescue && !ap_is_nxsb(b, c->block_size) && i < 1024 && (i + 1) * (uint64_t)c->block_size <= part_size; i++)
         if (ops->read(ctx, i * (uint64_t)c->block_size, b, c->block_size)) break;
     if (!ap_is_nxsb(b, c->block_size)) goto out;
+    /* Avant tout le reste : un Fusion compte aussi les blocs de l'autre disque. */
+    if (le64(b + 64) & ~2ull) { e = HFSP_E_UNSUPPORTED; goto out; }
     c->blocks = le64(b + 40);
     if (c->blocks > part_size / c->block_size) goto out;
     cnt = le32(b + 104); base = le64(b + 112);
@@ -967,6 +973,40 @@ out:
     }
     if (b) ops->free(ctx, b);
     if (e) apfs_unmount(c);
+    return e;
+}
+
+int apfs_hands_off(const struct apfs_ct *c)
+{
+    uint32_t i;
+    if (c->strange) return 1;
+    for (i = 0; i < c->nfs; i++) if (c->fs[i].err != HFSP_E_UNSUPPORTED && !c->fs[i].strange) return 0;
+    return 1;
+}
+
+int apfs_plausible(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, int ours, uint8_t *uuid)
+{
+    uint8_t h[128], *b;
+    uint32_t bs, i;
+    uint64_t n;
+    int e = ops->read(ctx, 0, h, sizeof(h));
+    if (e) return e;
+    bs = le32(h + 36);
+    if (part_size < 1048576 || le32(h + 32) != 0x4253584e || bs < 4096 || bs > 65536 || (bs & (bs - 1))) return HFSP_E_NOTHFS;
+    b = ops->alloc(ctx, bs);
+    if (!b) return HFSP_E_NOMEM;
+    /* Bloc 0 abime : un point de controle du meme conteneur, comme pour la reparation. */
+    for (i = 0; i < 1024 && (i + 1) * (uint64_t)bs <= part_size; i++) {
+        e = ops->read(ctx, i * (uint64_t)bs, b, bs);
+        if (e || (ap_is_nxsb(b, bs) && !memcmp(b + 72, h + 72, 16))) break;
+    }
+    if (!e) {
+        n = le64(b + 40);
+        if (i == 1024 || (i + 1) * (uint64_t)bs > part_size || (le64(b + 64) & ~2ull) || n > part_size / bs ||
+            (!ours && part_size / bs - n > 1048576 / bs)) e = HFSP_E_NOTHFS;
+        else memcpy(uuid, h + 72, 16);
+    }
+    ops->free(ctx, b);
     return e;
 }
 

@@ -921,6 +921,7 @@ int hfsp_mount(struct hfsp_vol *v, const struct hfsp_ops *ops, void *ctx, uint64
         { e = HFSP_E_NOTHFS; goto fail; }
     v->hfsx = sig == 0x4858;
     attr = be32(h + 4);
+    if (attr & HFSP_ATTR_UNKNOWN) v->strange = 1;
     v->journaled = (attr >> 13) & 1;
     v->unclean = (!((attr >> 8) & 1) && !(v->w && v->w->trusted)) || ((attr >> 11) & 1);
     if ((attr >> 11) & 1) v->damaged = 1;

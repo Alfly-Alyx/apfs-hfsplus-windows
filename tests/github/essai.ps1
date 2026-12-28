@@ -21,6 +21,8 @@ function Brancher {
         'select partition 3', 'assign letter=R noerr', 'list volume')
     Start-Sleep 1; $r
 }
+# Parties deja reussies avec ce driver, a ne pas refaire (SANS dans lancer.sh) : formatage, fenetre.
+$sans = @(if (Test-Path "$Kit\sans.txt") { (Get-Content "$Kit\sans.txt") -split '\s+' })
 function Hache($f) { (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
 function Empreinte($b) { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]$b)) -replace '-', '' }
 function Octets($n, $graine) { $b = [byte[]]::new($n); for ($i = 0; $i -lt $n; $i += 97) { $b[$i] = ($i * $graine + $graine) % 251 }; , $b }
@@ -313,7 +315,7 @@ public static class Fmt {
 '@
 @('create vdisk file=C:\essai\format.vhdx maximum=200 type=expandable', 'attach vdisk', 'create partition primary', 'assign letter=K') | Set-Content C:\essai\d.txt -Encoding ascii
 diskpart /s C:\essai\d.txt | Out-Null
-foreach ($n in $nosFormats) {
+foreach ($n in $(if ('formatage' -notin $sans) { $nosFormats })) {
     $lib = (Get-ItemProperty "$cleVF\$n").Library
     Voir "formatage $n" { [Fmt]::Faire($lib, '\??\K:', $n, "Neuf $($n.Length)", 0) } 0
     $i = [IO.DriveInfo]::new('K:'); for ($t = 0; $t -lt 20 -and -not $i.IsReady; $t++) { Start-Sleep -Milliseconds 250 }
@@ -422,7 +424,7 @@ function Presser($d, $nom) {
     $e = Elements $d | Where-Object { $_.Current.Name -match $nom -and $_.Current.ControlType.ProgrammaticName -notlike '*Text*' } | Select-Object -First 1
     if ($e) { $r = $e.Current.BoundingRectangle; [Fenetre]::Clic($r.X + $r.Width / 2, $r.Y + $r.Height / 2) }; [bool]$e
 }
-foreach ($d in $abimes) {
+foreach ($d in $(if ('fenetre' -notin $sans) { $abimes })) {
     [IO.DriveInfo]::GetDrives() | Out-Null; try { [IO.Directory]::GetFileSystemEntries("$d\", '*', 'AllDirectories') | Out-Null } catch { }
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
     Voir "$d a reparer" { [Trim]::Sale($d) } '1'
@@ -442,7 +444,9 @@ foreach ($d in $abimes) {
 if (Test-Path "$Kit\volformat.txt") {       # version de VolFormat a essayer, compilee ici : rien de lui dans le kit
     Note '== de l evenement a la reparation, avec la question de VolFormat'
     git clone -q https://github.com/Alfly-Alyx/VolFormat C:\essai\vf 2>&1 | Out-Null; Push-Location C:\essai\vf
-    git checkout -q (Get-Content "$Kit\volformat.txt") 2>&1 | Out-Null; Set-Location repair
+    git checkout -q (Get-Content "$Kit\volformat.txt") 2>&1 | Out-Null
+    if (-not (Test-Path repair)) { git checkout -q origin/repair-window 2>&1 | Out-Null }      # branche reecrite entre-temps
+    Note "   $(git log -1 --format='%h %s')"; Set-Location repair
     windres repair.rc -O coff C:\essai\r.o
     gcc -municode -mwindows -static -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -o "$env:ProgramFiles\VolFormat\VolRepair.exe" repair.c C:\essai\r.o -lcomctl32 -lole32 -lshell32 -lwtsapi32 -luuid
     schtasks /create /tn 'VolFormat\Repair' /xml task.xml /f | Out-Null; Pop-Location
@@ -466,7 +470,7 @@ if (Test-Path "$Kit\volformat.txt") {       # version de VolFormat a essayer, co
     tar -xf "$Kit\abime.tgz" -C C:\essai
     $t = Get-Date; Vdisk 'abime.vhdx' 'attach vdisk'; Start-Sleep 3; $l = Alertes 'attach vdisk'      # dans cet ordre : memes lettres qu'avant
     Note "   lettres : $abimes $l"
-    foreach ($d in $abimes + $l[0, 1, 3, 4]) {       # le deuxieme se decouvre a la lecture, les autres au montage
+    foreach ($d in $(if (Test-Path "$env:ProgramFiles\VolFormat\VolRepair.exe") { $abimes + $l[0, 1, 3, 4] })) {       # le deuxieme se decouvre a la lecture, les autres au montage
         if ($d -eq $abimes[1]) { Start-Sleep 8; try { [IO.Directory]::GetFileSystemEntries("$d\", '*', 'AllDirectories') | Out-Null } catch { }; [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
         $w = Attendre $d 'scan and fix|analyser et r'; Voir "$d, la question est posee" { [bool]$w }
         Voir "$d, analyser et reparer" { Appuyer $w '^(Scan and fix|Analyser et)' }
@@ -524,6 +528,43 @@ if (Test-Path "$Kit\alertes.tgz") {
     Get-Process | Where-Object MainWindowTitle | ForEach-Object { Note "   fenetre : $($_.ProcessName), $($_.MainWindowTitle)" }
     Note "   Explorateur lance : $([bool](Get-Process explorer -ErrorAction SilentlyContinue))"
     [GC]::Collect(); [GC]::WaitForPendingFinalizers(); Vdisk 'alertes.vhdx' 'detach vdisk'
+}
+if (Test-Path "$Kit\etrangers.tgz") {
+    Note '== volumes qui ne sont plus a nous, ou a fonction inconnue : ni annonces abimes, ni repares, pas un octet change'
+    tar -xf "$Kit\etrangers.tgz" -C C:\essai
+    Add-Type -Namespace N -Name Lien -MemberDefinition '[DllImport("kernel32", CharSet = CharSet.Unicode)] public static extern bool DefineDosDeviceW(int f, string n, string t);'
+    Add-Type @'
+using System; using System.IO; using System.Security.Cryptography; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class Brut {      // octets d'une partition, lus sur le disque
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr p, uint c, uint f, IntPtr t);
+    public static string Sha(int disque, long de, long n) {
+        using (var h = CreateFileW(@"\\.\PhysicalDrive" + disque, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) using (var f = new FileStream(h, FileAccess.Read, 1 << 20)) using (var s = SHA256.Create()) {
+            var b = new byte[1 << 20]; f.Seek(de, SeekOrigin.Begin);
+            while (n > 0) { int r = f.Read(b, 0, (int)Math.Min(n, b.Length)); if (r == 0) return "fin"; s.TransformBlock(b, 0, r, b, 0); n -= r; }
+            s.TransformFinalBlock(b, 0, 0); return BitConverter.ToString(s.Hash).Replace("-", "").ToLower();
+        }
+    }
+}
+'@
+    $t = Get-Date; Vdisk 'etrangers.vhdx' 'attach vdisk'; Start-Sleep 4
+    $n = (Get-DiskImage C:\essai\etrangers.vhdx).Number; $k = 0
+    $parts = @(Get-Partition -DiskNumber $n | Sort-Object Offset)
+    foreach ($ligne in Get-Content C:\essai\etrangers.txt) {
+        $nom, $fs, $sha = $ligne -split ' '; $q = $parts[$k++]; $d = 'W:'
+        [N.Lien]::DefineDosDeviceW(1, $d, "\Device\Harddisk$n\Partition$($q.PartitionNumber)") | Out-Null       # Windows ne donne pas de lettre a tous
+        if ($fs -eq 'RAW') { Voir "$nom, pas monte par nous" { Ouvrir $d } 'erreur 1005' }
+        else { Voir "$nom, monte" { Ouvrir $d }; Voir "$nom, rien a reparer" { [Trim]::Sale($d) } '0' }
+        $dll = if ($fs -eq 'RAW') { 'APFS', 'HFS+', 'HFS' } else { , $fs }
+        foreach ($x in $dll) {
+            $code = if ($fs -ne 'RAW' -or ($nom -like 'fusion*' -and $x -eq 'APFS')) { '3 False 50' } else { '3 False 1005' }
+            Voir "$nom, chkdsk /f, DLL $x : refus" { [Chk]::Faire((Dll $x), "\??\$d", $true) } $code
+        }
+        [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        [N.Lien]::DefineDosDeviceW(6, $d, "\Device\Harddisk$n\Partition$($q.PartitionNumber)") | Out-Null
+        Voir "$nom, octets intacts" { [Brut]::Sha($n, $q.Offset, $q.Size) } $sha
+    }
+    Voir 'aucun evenement 55' { @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 55; StartTime = $t } -ErrorAction SilentlyContinue).Count } '0'
+    Vdisk 'etrangers.vhdx' 'detach vdisk'
 }
 if (Test-Path "$Kit\uraw.dll") {
     Note '== vrai chkdsk, avec le module de VolFormat'

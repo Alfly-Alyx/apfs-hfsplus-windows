@@ -375,18 +375,21 @@ static int apple_area(struct hfsp_vol *v, const uint8_t *vh, struct area *a, uin
     uint8_t j[52];
     uint32_t bs = be32(vh + 40), sum;
     uint64_t jib = v->base + (uint64_t)be32(vh + 12) * bs;
+    uint32_t flags;
     int e;
     *init = 0;
     if (!be32(vh + 12) || jib > v->part_size - 512) return HFSP_E_CORRUPT;
     e = v->ops->read(v->ctx, jib, j, sizeof(j));
     if (e) return e;
-    if (!(be32(j) & 1)) return HFSP_E_UNSUPPORTED;      /* journal sur un autre disque */
-    *init = (be32(j) & 4) != 0;
+    flags = be32(j);
+    if ((flags & ~4u) == 2) return HFSP_E_UNSUPPORTED;  /* journal sur un autre disque */
+    if (!(flags & 1)) return HFSP_E_CORRUPT;
+    *init = (flags & 4) != 0;
     a->off = v->base + be64(j + 36);
     a->size = be64(j + 44);
     if (be64(j + 36) > v->part_size || a->size < 65536 || a->size > ((uint64_t)JOFF << 20) || a->size % 512 ||
         a->off % 512 || a->off > v->part_size || a->size > v->part_size - a->off) return HFSP_E_CORRUPT;
-    if (*init) return HFSP_OK;
+    if (*init) return flags & ~7u ? HFSP_E_UNSUPPORTED : HFSP_OK;
     e = v->ops->read(v->ctx, a->off, j, 48);
     if (e) return e;
     a->big = be32(j) == JMAGIC;
@@ -406,7 +409,8 @@ static int apple_area(struct hfsp_vol *v, const uint8_t *vh, struct area *a, uin
     if (*end == a->size) *end = a->first;
     if (*start < a->first || *start > a->size || *start % 512 || *end < a->first || *end > a->size || *end % 512)
         return HFSP_E_CORRUPT;
-    return HFSP_OK;
+    /* Tout le reste est juste : ces indicateurs ne sont pas une erreur, mais une fonction inconnue. */
+    return flags & ~7u ? HFSP_E_UNSUPPORTED : HFSP_OK;
 }
 
 /* Notre journal, dans le dernier secteur :
@@ -488,10 +492,11 @@ int hi_log_replay(struct hfsp_vol *v, const uint8_t *vh)
     if (bs < 512 || bs % 512) return HFSP_OK;   /* le montage le refusera */
     v->block_size = bs;
     if (v->plain || !(attr & 0x2000)) return own_replay(v, vh);
-    /* Un systeme qui ignore le journal a pu modifier le volume : le journal ne vaut plus rien. */
-    if (memcmp(vh + 8, "HFSJ", 4)) return HFSP_OK;
     memset(&a, 0, sizeof(a));
     e = apple_area(v, vh, &a, &start, &end, &seq, &init);
+    if (e == HFSP_E_UNSUPPORTED) v->strange = 1;
+    /* Un systeme qui ignore le journal a pu modifier le volume : le journal ne vaut plus rien. */
+    if (memcmp(vh + 8, "HFSJ", 4)) return HFSP_OK;
     if (e == HFSP_E_IO || e == HFSP_E_NOMEM) return e;
     if (e == HFSP_E_CORRUPT) v->damaged = 1;
     if (e) return HFSP_OK;                      /* lisible quand meme ; l'ecriture sera refusee */
@@ -500,6 +505,7 @@ int hi_log_replay(struct hfsp_vol *v, const uint8_t *vh)
     if (!init && start != end) {
         e = replay_area(v, &a, start, end, 1);
         if (e == HFSP_E_CORRUPT) v->damaged = 1;
+        if (e == HFSP_E_UNSUPPORTED) v->strange = 1;    /* trop long pour etre relu ici ; un Mac le peut */
         if (e == HFSP_E_CORRUPT || e == HFSP_E_UNSUPPORTED) { hi_w_close(v); return HFSP_OK; }
         if (e) return e;
     }

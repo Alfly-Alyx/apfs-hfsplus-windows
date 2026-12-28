@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include "hfsp_int.h"
 #include "hfsp_check.h"
+#include "recognize.h"
 
 #define NONE   0xffffffffu
 #define LINES  300u             /* messages par passage */
@@ -967,7 +968,7 @@ static int cat_counts(struct ck *c)
                 wb32(d + 80, code = 0); c->t[T_CAT].dirty = 1;
             }
             c->codings |= 1ull << (code == 152 ? 48 : code == 140 ? 49 : code);
-            if (be16(d + 42) && (c->it[i].dir ? type != 4 : type != 1 && type != 2 && type != 6 && type != 8 && type != 10 && type != 12)) {
+            if (be16(d + 42) && (c->it[i].dir ? type != 4 : type != 1 && type != 2 && type != 6 && type != 8 && type != 10 && type != 12 && type != 14)) {
                 bad(c, "\"%s\" (%u) : genre de fichier faux dans les droits.", name, c->it[i].cnid);
                 wb16(d + 42, (be16(d + 42) & 07777) | (c->it[i].dir ? 040000 : 0100000)); c->t[T_CAT].dirty = 1;
             }
@@ -1047,45 +1048,32 @@ static int attrs_check(struct ck *c, struct exts *x)
 
 /* ---- le volume ---------------------------------------------------------------------------- */
 
-static int head_ok(struct ck *c, const uint8_t *h, uint64_t size)
-{
-    uint32_t sig = be16(h), bs;
-    if (sig == 0x4244) {
-        bs = be32(h + 0x14);
-        return bs >= 512 && !(bs % 512) && be16(h + 0x12) && h[0x24] <= 27 && (uint64_t)be16(h + 0x1c) * 512 + (uint64_t)be16(h + 0x12) * bs <= size &&
-               (uint64_t)be16(h + 0x0e) * 512 + (be16(h + 0x12) + 7) / 8 <= (uint64_t)be16(h + 0x1c) * 512;
-    }
-    (void)c;
-    if (!((sig == 0x482b && be16(h + 2) == 4) || (sig == 0x4858 && be16(h + 2) == 5))) return 0;
-    bs = be32(h + 40);
-    return bs >= 512 && !(bs & (bs - 1)) && bs <= 1u << 30 && be32(h + 44) && (uint64_t)be32(h + 44) * bs <= size;
-}
-
 static int volume_open(struct ck *c, const struct hfsp_ops *ops, void *ctx, uint64_t size)
 {
     struct hfsp_vol *v = &c->v;
     uint8_t *h = c->vh, a[512];
-    int e;
+    int e, kind;
     memset(v, 0, sizeof(*v));
     v->ops = ops; v->ctx = ctx; v->part_size = size;
-    if (size < 4096) return HFSP_E_NOTHFS;
+    /* La copie de secours en fin de volume ne suffit pas : elle peut survivre a un formatage dans un autre format. */
+    e = recognize(ops, ctx, size, &kind);
+    if (e) return e;
+    if (kind != KIND_HFSP && kind != KIND_HFS && kind != KIND_WRAPPED) return HFSP_E_NOTHFS;
     e = ops->read(ctx, 1024, h, 512);
     if (e) return e;
-    /* La copie de secours en fin de volume ne suffit pas : elle peut survivre a un formatage dans un autre format. */
-    if (!(be16(h) == 0x4244 ? be16(h + 0x7c) != 0x4858 : be32(h) == 0x482b0004 || be32(h) == 0x48580005)) return HFSP_E_NOTHFS;
-    if (be16(h) == 0x4244 && be16(h + 0x7c) == 0x482b) {
+    if (kind == KIND_WRAPPED) {
         v->base = (uint64_t)be16(h + 0x1c) * 512 + (uint64_t)be16(h + 0x7e) * be32(h + 0x14);
         if (v->base > size - 4096) return HFSP_E_CORRUPT;
         if (c->r->repair) return HFSP_E_UNSUPPORTED;            /* volume HFS+ dans une enveloppe HFS */
         e = ops->read(ctx, v->base + 1024, h, 512);
         if (e) return e;
     }
-    if (!head_ok(c, h, size - v->base)) {
+    if (!hfs_head_ok(h, size - v->base)) {
         uint64_t at = size - 1024;
         if (v->base) return HFSP_E_CORRUPT;
         e = ops->read(ctx, at, a, 512);
         if (e) return e;
-        if (!head_ok(c, a, size)) return HFSP_E_NOTHFS;
+        if (!hfs_head_ok(a, size)) return HFSP_E_NOTHFS;
         bad(c, "En-tete du volume illisible, copie de secours utilisee.");
         memcpy(h, a, 512);
         c->alt = 1;
@@ -1094,8 +1082,10 @@ static int volume_open(struct ck *c, const struct hfsp_ops *ops, void *ctx, uint
         e = hi_log_replay(v, h);
         if (e) return e;
         if (v->w) { e = hi_read(v, v->base + 1024, h, 512); if (e) return e; }
-        if (!head_ok(c, h, size - v->base)) return HFSP_E_CORRUPT;
+        if (!hfs_head_ok(h, size - v->base)) return HFSP_E_CORRUPT;
     }
+    /* Fonction inconnue : ce qui a l'air faux ne l'est peut-etre pas. */
+    if (v->strange || (be16(h) != 0x4244 && (be32(h + 4) & HFSP_ATTR_UNKNOWN))) return HFSP_E_UNSUPPORTED;
     v->plain = be16(h) == 0x4244;
     if (v->plain) {
         v->base = (uint64_t)be16(h + 0x1c) * 512; v->block_size = be32(h + 0x14); v->total_blocks = be16(h + 0x12);

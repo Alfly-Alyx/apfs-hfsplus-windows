@@ -43,6 +43,8 @@ Ce module est dans les sources de VolFormat, pas encore dans une version publié
 Quand un volume est abîmé, Windows peut proposer « Analyser et réparer », puis « Réparer ce lecteur », comme pour ses propres formats. Il demande
 l'état du volume au driver, puis charge « U » + le nom du système de fichiers + « .dll » depuis System32 : l'installateur y place donc les trois DLL.
 Le driver écrit aussi l'évènement 55 dans le journal Système, une fois par montage. Même un volume trop abîmé pour être lu est annoncé ainsi : ses dossiers rendent une erreur, et la réparation reste possible.
+
+Rien n'est annoncé, et la réparation refuse d'écrire, quand le volume utilise une fonction que ce driver ne connaît pas (chiffrement, volume scellé, Fusion, journal externe, option inconnue), ou quand un ancien en-tête APFS, HFS+ ou HFS est resté sous autre chose : RAID ou LVM de Linux, LUKS, BitLocker, NTFS, FAT, exFAT, ReFS, ext, XFS, Btrfs, F2FS, ZFS, bcache, mémoire d'échange... Un tel reste n'est pas monté non plus. Seuls les signatures et les types de partition connus se reconnaissent ainsi : avant de réparer un disque que Windows dit abîmé, vérifiez que c'est encore un disque APFS ou HFS+.
 VolFormat se servira de l'évènement pour poser la question quand Windows ne la
 pose pas ; pas encore dans une version publiée.
 

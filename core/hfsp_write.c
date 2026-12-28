@@ -2077,7 +2077,7 @@ int hfsp_rw_begin(struct hfsp_vol *v, uint32_t sector, uint32_t now_gmt, uint32_
     struct hfsp_w *w;
     int e = HFSP_OK;
     if (v->w && v->w->rw) return HFSP_OK;
-    if (v->locked || v->unclean || !v->ops->write || !v->ops->flush || (!v->plain && v->base)) return HFSP_E_READONLY;
+    if (v->locked || v->unclean || v->strange || !v->ops->write || !v->ops->flush || (!v->plain && v->base)) return HFSP_E_READONLY;
     if (sector < 512 || sector > 4096 || (sector & (sector - 1)) || v->part_size % sector) return HFSP_E_READONLY;
     if (!v->w) e = hi_w_open(v, sector);
     if (e) return e;

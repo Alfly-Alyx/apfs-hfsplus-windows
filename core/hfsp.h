@@ -73,6 +73,9 @@ struct hfsp_btree {
     uint8_t plain;
 };
 
+/* Attributs du volume sans sens connu, ou connus mais non geres : contenu chiffre (30), dates etendues (29). */
+#define HFSP_ATTR_UNKNOWN 0x7fff407fu
+
 #define HFSP_CACHE_NODES 32
 struct hfsp_cache_slot { struct hfsp_btree *bt; uint32_t node; uint32_t stamp; uint8_t *data; };
 
@@ -89,6 +92,7 @@ struct hfsp_vol {
     uint8_t hfsx, journaled, unclean;
     uint8_t damaged;            /* note comme incoherent par un systeme precedent, ou journal illisible : a reparer */
     uint8_t locked;           /* protege en ecriture par son en-tete */
+    uint8_t strange;          /* utilise une fonction inconnue ici : jamais modifie, ni annonce abime, ni repare */
     struct hfsp_btree attr;   /* attributs, ouverts a la demande : passer par hfsp_xattr */
     struct hfsp_fork attr_fork;
     uint8_t attr_open;

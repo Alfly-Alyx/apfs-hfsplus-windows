@@ -39,6 +39,7 @@ struct apfs_fs {
     uint8_t fold, hashed;       /* casse ignoree ; noms ranges par empreinte */
     uint8_t prealloc;           /* les plages au-dela de la taille portent un drapeau */
     uint8_t dirty, relabel;
+    uint8_t strange;            /* utilise une fonction inconnue ici : jamais modifie, ni annonce abime, ni repare */
     struct apfs_where *map;     /* verification seulement */
     uint32_t nmap;
     uint64_t snaps;             /* arbre des instantanes */
@@ -57,6 +58,7 @@ struct apfs_ct {
     uint64_t blocks, free_blocks, xid, omap;
     uint8_t uuid[16];
     uint8_t older;              /* le point de controle le plus recent etait illisible */
+    uint8_t strange;            /* comme dans apfs_fs, pour tout le conteneur */
     struct apfs_fs *fs;
     struct apfs_slot cache[APFS_CACHE_NODES];
     uint32_t *norm;             /* 2 noms normalises */
@@ -86,6 +88,11 @@ int  apfs_mount(struct apfs_ct *c, const struct hfsp_ops *ops, void *ctx, uint64
 int  apfs_mount_below(struct apfs_ct *c, const struct hfsp_ops *ops, void *ctx, uint64_t part_size, uint64_t below,
                       int (*rescue)(struct apfs_ct *, struct apfs_fs *, uint64_t));
 void apfs_unmount(struct apfs_ct *c);
+/* Vrai si aucun volume n'est de ceux qu'on sait modifier : ni le conteneur ni ses volumes ne sont a reparer. */
+int  apfs_hands_off(const struct apfs_ct *c);
+/* Le montage a echoue : reste-t-il un en-tete sur, pour un conteneur de la taille de cette partition ? ours : la table des partitions le
+ * dit aussi, la taille peut alors differer. Rend HFSP_OK, HFSP_E_NOTHFS, ou une erreur de lecture ; uuid : 16 octets. */
+int  apfs_plausible(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, int ours, uint8_t *uuid);
 int  apfs_get(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, struct apfs_info *out);
 int  apfs_lookup(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len,
                  struct apfs_info *out, uint16_t *real, uint16_t *real_len);

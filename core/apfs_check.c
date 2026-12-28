@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include "apfs_check.h"
 #include "apfs_int.h"
+#include "recognize.h"
 
 #define LINES    40u
 #define PASSES   7
@@ -26,9 +27,7 @@
 #define F_RSRC      0x4000ull
 #define F_LONGSIZE  0x40000ull
 #define I_CUTTING   0x80ull
-#define IN_CLASS    60                  /* classe de protection : 0 a 6, sauf 5 */
 #define SOFT_KEY    4ull                /* cle d'un volume chiffre par logiciel ; zero ailleurs */
-#define FLAGS       0x027fffdfull      /* tous ceux qui existent */
 
 enum { SAME, MOD, FRESH, DEAD };
 struct rec { uint8_t *k, *v; uint32_t klen, vlen; struct ap_key key; uint64_t xid; uint8_t st, old; };      /* old : version perimee, faute de mieux */
@@ -66,7 +65,7 @@ struct ck {
     uint32_t nv, found, fixable, shown;
     uint8_t *use, *disk, *queue;            /* un bit par bloc : calcule, selon la carte, en attente */
     uint8_t *data, old;                     /* plages de fichiers d'un volume ; feuille perimee en cours de lecture */
-    uint8_t partial, space, trees, ro, container;
+    uint8_t partial, space, trees, ro, container, strange;     /* strange : enregistrements de type inconnu */
     struct obj *fso;            /* en-tetes des volumes */
     uint32_t nfso, capfso;
     struct obj *scan; uint32_t nscan, capscan; uint64_t scan_xid;
@@ -606,11 +605,11 @@ static int fields_clean(uint8_t *fix, const uint8_t *v, uint32_t len)
     if (!len || !fields_ok(v, len)) return 0;
     for (i = 0, off = 4 + 4u * le16(v); i < le16(v); i++) {
         uint32_t sz = le16(v + 6 + 4 * i);
-        uint8_t type = v[4 + 4 * i], has = v[5 + 4 * i], want = has & 0x3b;
-        if (type == X_NAME) want = 0x02;
-        if (type == X_DSTREAM) want = 0x20;
-        if (type == X_DIRSTATS) want = 0x22;
-        if (type == X_SPARSE) want = 0x28;
+        uint8_t type = v[4 + 4 * i], has = v[5 + 4 * i], more = has & 0xc4, want = has;     /* more : sans sens connu, laisses */
+        if (type == X_NAME) want = 0x02 | more;
+        if (type == X_DSTREAM) want = 0x20 | more;
+        if (type == X_DIRSTATS) want = 0x22 | more;
+        if (type == X_SPARSE) want = 0x28 | more;
         if (has != want) { wrong = 1; if (fix) fix[4 * i + 5] = want; }
         for (x = sz; x < ((sz + 7) & ~7u); x++) if (v[off + x]) { wrong = 1; if (fix) fix[off + x] = 0; }
         off += (sz + 7) & ~7u;
@@ -655,12 +654,6 @@ static int check_drec(struct ck *k, struct vol *v, uint32_t at)
         drop(r);
         if (name_taken(k, v, old.key.id, old.key.name) || name_key(k, v, old.key.id, old.key.name, key, &klen)) return HFSP_OK;
         return cat_add(k, v, key, klen, old.v, fields_ok(old.v + 18, old.vlen - 18) ? old.vlen : 18, old.xid, FRESH);
-    }
-    if (r->key.id != 6 && (le16(r->v + 16) & ~15u)) {
-        int e = replace(k, r, r->v, r->vlen);
-        bad(k, "\"%s\" : indicateurs de l'entree invalides.", r->key.name);
-        if (e) return e;
-        put16(r->v + 16, le16(r->v + 16) & 15);
     }
     if (!fields_ok(r->v + 18, r->vlen - 18)) { bad(k, "\"%s\" : complements de l'entree illisibles.", r->key.name); return replace(k, r, r->v, 18); }
     return HFSP_OK;
@@ -709,7 +702,7 @@ static int check_records(struct ck *k, struct vol *v)
             if (ok) e = check_drec(k, v, i);
             break;
         case 13: break;             /* empreintes : laissees telles quelles */
-        default: ok = 0;
+        default: k->strange = 1;    /* les noeuds ont une somme de controle : ce n'est pas une erreur, mais une fonction inconnue */
         }
         r = &v->r[i];
         if (!ok || r->key.id >= v->limit) { lost++; drop(r); }
@@ -1249,24 +1242,21 @@ static int check_flags(struct ck *k, struct vol *v)
         struct ap_ino in = edit(k, r);
         uint64_t f = le64(in.v + IN_FLAGS), g = f;
         uint32_t sz, bsd = le32(in.v + IN_BSD), b = bsd;
-        int class;
         g = (g & ~(F_RSRC | I_NO_RSRC)) | (o->xattrs & XA_RSRC ? F_RSRC : I_NO_RSRC);
         g = o->xattrs & XA_SEC ? g | F_SECURITY : g & ~F_SECURITY;
         g = o->xattrs & XA_FINDER || ap_field(&in, 7, &sz) ? g | F_FINDER : g & ~F_FINDER;
         g = ap_field(&in, X_SPARSE, &sz) ? g | I_SPARSE : g & ~I_SPARSE;
         g = ap_field(&in, 15, &sz) ? g | 0x2000000 : g & ~0x2000000ull;
-        g &= FLAGS & ~I_CUTTING;        /* une reduction interrompue : les plages sont deja controlees */
+        g &= ~I_CUTTING;        /* une reduction interrompue : les plages sont deja controlees */
         if (!is_dir(o)) {
             g &= ~(I_DIRSTATS | F_ORIGIN);
             if (ap_field(&in, X_DIRSTATS, &sz)) e = set_field(k, &in, X_DIRSTATS, 0, NULL, 0);
         }
         if ((g & I_CLONED) && !(g & I_EVER_CLONED) && !(f & I_CLONED)) g |= I_EVER_CLONED;
         b = o->xattrs & XA_CMP ? b | 0x20 : b & ~0x20u;
-        class = le32(in.v + IN_CLASS) > 6 || le32(in.v + IN_CLASS) == 5;
-        if (in.len == r->vlen && g == f && b == bsd && !class && !le16(in.v + 82) && ((f & F_LONGSIZE) || !le64(in.v + 84))) continue;
+        if (in.len == r->vlen && g == f && b == bsd && !le16(in.v + 82) && ((f & F_LONGSIZE) || !le64(in.v + 84))) continue;
         bad(k, "Fichier %llu : indicateurs incoherents.", (unsigned long long)o->id);
         put64(in.v + IN_FLAGS, g); put32(in.v + IN_BSD, b); put16(in.v + 82, 0);
-        if (class) put32(in.v + IN_CLASS, 0);
         if (!(f & F_LONGSIZE)) put64(in.v + 84, 0);
         e = replace(k, r, in.v, in.len);
     }
@@ -2205,9 +2195,12 @@ int apfs_check(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, struct
 {
     struct ck *k = malloc(sizeof(*k));
     uint64_t below = ~0ull;
-    int pass, try, tight = 0, e = HFSP_OK;
+    int pass, try, tight = 0, kind, e;
+    r->found = r->left = r->files = r->folders = r->skipped = 0;
+    e = recognize(ops, ctx, part_size, &kind);
+    if (!e && kind != KIND_APFS) e = HFSP_E_NOTHFS;
+    if (e) { free(k); return e; }
     if (!k) return HFSP_E_NOMEM;
-    r->found = r->left = 0;
     for (pass = 0; pass < PASSES; pass++) {
         r->files = r->folders = r->skipped = 0;
         for (try = 0; ; try++) {
@@ -2217,12 +2210,19 @@ int apfs_check(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, struct
             if (e) break;
             e = apfs_rw_begin(&k->c, r->sector, r->now);
             if (e == HFSP_E_READONLY || e == HFSP_E_UNSUPPORTED) e = HFSP_OK;    /* controle seul */
+            if (!e && r->repair && apfs_hands_off(&k->c)) { r->skipped = k->c.nfs; e = HFSP_E_UNSUPPORTED; }    /* rien n'est encore ecrit */
             if (!e) e = examine(k);
             if (e != HFSP_E_CORRUPT || try == 16) break;
             below = le64(k->c.sb + 16);     /* gestion de l'espace illisible : point precedent */
             ck_close(k);
         }
         if (e) break;
+        if (k->strange) {
+            say(k, "Ce conteneur utilise une fonction inconnue : il n'est ni controle ni repare.");
+            r->found = r->left = 0; r->skipped = k->c.nfs;
+            e = HFSP_E_UNSUPPORTED;
+            break;
+        }
         if (!pass) r->found = k->found;
         r->left = k->found;
         if (!r->repair || !k->fixable || !k->c.w || pass + 1 == PASSES) break;

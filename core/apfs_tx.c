@@ -897,7 +897,8 @@ static int eph_load(struct apfs_ct *c)
     uint32_t dn = le32(sb + 104), nd = le32(sb + 108), idx = le32(sb + 136), maps = le32(sb + 140), i, j, k, per = (c->block_size - 40) / 40;
     uint64_t base = le64(sb + 112), data = le64(sb + 120);
     int e;
-    if (!maps || maps > dn || idx >= dn || !nd || nd >> 31 || data >= c->blocks || nd > c->blocks - data) return HFSP_E_CORRUPT;
+    if (nd >> 31) return HFSP_E_READONLY;       /* zone en plusieurs morceaux */
+    if (!maps || maps > dn || idx >= dn || !nd || data >= c->blocks || nd > c->blocks - data) return HFSP_E_CORRUPT;
     maps--;
     w->eph = get(c, (size_t)maps * per * sizeof(*w->eph) + 1);
     if (!w->eph) return HFSP_E_NOMEM;
@@ -977,6 +978,7 @@ static int space_load(struct apfs_ct *c)
     w->bpc = le32(sm + 36); w->per_cib = le32(sm + 40);
     w->ncibs = le32(sm + SM_CIBS);
     if (le32(sm + 68) || le64(sm + 96)) return HFSP_E_READONLY; /* plus de 8 To environ, ou Fusion */
+    if ((le32(sm + 144) & ~1u) || (!le32(sm + 144) && le32(sm + SM_ADDR) < 344)) return HFSP_E_READONLY;    /* autre version */
     if (le32(sm + 32) != c->block_size || w->bpc != c->block_size * 8 || !w->per_cib || w->per_cib > (c->block_size - 40) / 32 ||
         le64(sm + 48) != c->blocks || le64(sm + 56) != (c->blocks + w->bpc - 1) / w->bpc ||
         w->ncibs != (le64(sm + 56) + w->per_cib - 1) / w->per_cib) return HFSP_E_CORRUPT;
@@ -1089,7 +1091,7 @@ static int volume_check(struct apfs_ct *c, struct apfs_fs *f)
     if (e) return e;
     f->quota = le64(b + 80); f->held = le64(b + 72);
     f->prealloc = (le64(b + 56) & 0x80) != 0;
-    if (le64(b + 48) || (le64(b + 56) & ~0x8bull) || le64(b + 976) || le64(b + 1024)) return HFSP_E_READONLY;
+    if (f->strange || (le64(b + 56) & ~0x8bull)) return HFSP_E_READONLY;
     if ((le32(b + 116) & 0xffff) != T_BTREE || (le32(b + 120) & 0xffffffffu) != (O_PHYSICAL | T_BTREE)) return HFSP_E_READONLY;
     ext = f->s.ext; snaps = f->nsnap; bare = (le64(b + 56) & 2) != 0;
     e = ap_block(c, f->s.omap_obj, T_OMAP, &b);
@@ -1129,7 +1131,7 @@ int apfs_rw_begin(struct apfs_ct *c, uint32_t sector, int64_t now)
     uint32_t i, ok = 0;
     int e;
     if (c->w) return HFSP_OK;
-    if ((c->older && !c->rescue) || sector > c->block_size || le64(c->sb + 48) || (le64(c->sb + 64) & ~2ull)) return HFSP_E_READONLY;
+    if ((c->older && !c->rescue) || sector > c->block_size || c->strange) return HFSP_E_READONLY;
     w = c->w = get(c, sizeof(*w));
     if (!w) return HFSP_E_NOMEM;
     w->sector = sector; w->now = now;

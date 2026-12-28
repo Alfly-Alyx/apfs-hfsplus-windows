@@ -9,6 +9,7 @@
 #include "textes.h"
 #include "../core/hfsp_check.h"
 #include "../core/apfs_check.h"
+#include "../core/recognize.h"
 
 #define BUFFER (256u * 1024)
 
@@ -72,17 +73,18 @@ static void *Alloc(void *Context, size_t n) { (void)Context; return HeapAlloc(Ge
 static void Free(void *Context, void *p) { (void)Context; HeapFree(GetProcessHeap(), 0, p); }
 static const struct hfsp_ops Ops = { Read, Alloc, Free, Write, Flush, NULL };
 
-/* Memes signatures que celles inscrites pour chkdsk (setup/apfshfs.nsi). La copie de secours seule ne suffit
- * jamais : elle peut survivre a un formatage dans un autre format. */
+/* Meme decision que le montage, partition comprise (core/recognize.h). */
 static int Recognize(DISK *d)
 {
-    BYTE b[2048];
-    const BYTE *h = b + 1024, *w = h + 124;
-    if (d->Size < 4096 || Read(d, 0, b, sizeof(b))) return 0;
-    if (!memcmp(b + 32, "NXSB", 4)) return VERIFY_APFS;
-    if (!memcmp(h, "H+\0\4", 4) || !memcmp(h, "HX\0\5", 4)) return VERIFY_HFSPLUS;
-    if (memcmp(h, "BD", 2) || !memcmp(w, "HX", 2)) return 0;
-    return memcmp(w, "H+", 2) ? VERIFY_HFS : VERIFY_HFSPLUS;
+    PARTITION_INFORMATION_EX p;
+    enum part_type Type = PART_UNKNOWN;
+    DWORD n;
+    int Kind;
+    if (DeviceIoControl(d->Handle, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0, &p, sizeof(p), &n, NULL))
+        Type = p.PartitionStyle == PARTITION_STYLE_GPT ? part_type_gpt((const uint8_t *)&p.Gpt.PartitionType) :
+               p.PartitionStyle == PARTITION_STYLE_MBR ? part_type_mbr(p.Mbr.PartitionType) : PART_UNKNOWN;
+    if (Type == PART_FOREIGN || recognize(&Ops, d, d->Size, &Kind)) return 0;
+    return Kind == KIND_APFS ? VERIFY_APFS : Kind == KIND_HFS ? VERIFY_HFS : Kind == KIND_NONE ? 0 : VERIFY_HFSPLUS;
 }
 
 static uint32_t Since1904(const FILETIME *f)
