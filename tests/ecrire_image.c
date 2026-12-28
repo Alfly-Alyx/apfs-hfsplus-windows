@@ -216,7 +216,27 @@ static void reunite(void)
 
 static int press(void)
 {
-    struct fs_info inf; struct fs_press *p; int e, done = 0, i = pick(rnd(8) ? 0 : 1);
+    /* Fichiers en milliers de morceaux : compresser, retablir, supprimer. Trop pour une seule operation. */
+    static const struct { char f, w; } suite[] = { { 3, 'x' }, { 1, 'c' }, { 1, 'd' }, { 1, 'c' }, { 2, 'c' }, { 1, 'x' }, { 2, 'd' }, { 2, 'n' }, { 2, 'r' } };
+    static size_t turn; static int neuf; int forced = getenv("MORCEAUX") && turn < sizeof(suite) / sizeof(suite[0]);
+    struct fs_info inf; struct fs_press *p; int e, done = 0, i = forced ? suite[turn].f : pick(rnd(8) ? 0 : 1);
+    if (forced) {
+        char w = suite[turn++].w;
+        if ((e = get(i, &inf))) DIE("morceaux : introuvable %d", e);
+        if (w == 'x') { e = fs_remove(&vol, D(2), m[i].name, 2); if (!e) m[i].used = 0; return e; }
+        if (w == 'n') {                         /* un petit fichier, qui prendra la place de f2 */
+            uint16_t n[2] = { 'z', 'z' };
+            if ((e = fs_create(&vol, D(2), n, 2, 0, &inf))) return e;
+            neuf = nobj++; m[neuf] = m[i]; m[neuf].cnid = inf.id; m[neuf].size = 0; m[neuf].mark = 0; memcpy(m[neuf].name, n, 4);
+            return 0;
+        }
+        if (w == 'r') {
+            if ((e = fs_rename(&vol, D(2), m[neuf].name, 2, D(2), m[i].name, 2, 1))) return e;
+            memcpy(m[neuf].name, m[i].name, 4); m[i].used = 0; return 0;
+        }
+        if (inf.compressed != (w == 'd')) DIE("morceaux : etape %zu, compresse %d", turn, inf.compressed);
+        if (w == 'c') goto go;
+    }
     if (!i) {                                   /* la racine */
         inf = vol.root;
         if ((e = fs_mark(&vol, &inf, m[0].mark ^ 1))) return e;
@@ -224,20 +244,21 @@ static int press(void)
         return vol.root.marked == m[0].mark ? 0 : HFSP_E_CORRUPT;
     }
     if ((e = get(i, &inf)) == HFSP_E_NOMEM) return e; else if (e) DIE("compresser : introuvable %d", e);
-    if (m[i].dir || !rnd(5)) {
+    if (!forced && (m[i].dir || !rnd(5))) {
         int on = (int)rnd(m[i].dir ? 2 : 3);
         if ((e = fs_mark(&vol, &inf, on))) return e;
         m[i].mark = on;
         nmarks++; return 0;
     }
     if (inf.compressed) { e = fs_unpack(&vol, &inf); if (!e && inf.compressed) DIE("encore compresse"); nunpress += !e; if (e == HFSP_E_NOSPACE) npfull++; return e; }
+go:
     e = fs_press_begin(&vol, &inf, &p);
     if (e == FS_NO_GAIN) { nogain++; return 0; }
     if (e) return e;
     while (!e && !done) {
-        e = fs_press_step(&vol, p, 1 + rnd(3), &done);
+        e = fs_press_step(&vol, p, forced ? 60 : 1 + rnd(3), &done);
         if (!e && !rnd(6)) e = fs_sync(&vol);
-        if (!e && !rnd(15)) { if (fs_press_end(&vol, p, NULL) != FS_NO_GAIN) DIE("abandon"); ndropped++; return 0; }
+        if (!e && !forced && !rnd(15)) { if (fs_press_end(&vol, p, NULL) != FS_NO_GAIN) DIE("abandon"); ndropped++; return 0; }
     }
     if (e) (void)fs_press_end(&vol, p, NULL); else e = fs_press_end(&vol, p, &inf);
     if (e == FS_NO_GAIN) { nogain++; return 0; }
@@ -253,7 +274,7 @@ static int plain_first(struct fs_info *i) { return i->compressed ? fs_unpack(&vo
 static int op(void)
 {
     uint32_t w = rnd(100); int e = 0, d, i, l, t; uint16_t n[64]; struct fs_info inf;
-    if (presser && !rnd(3)) return press();
+    static long nop; if (presser && ((getenv("MORCEAUX") && nop++ < 9) || !rnd(3))) return press();
     static int on = -1; if (on < 0) on = getenv("GATHER") != NULL;
     if (on && !rnd(4)) return gather();
     if (w < 40 && nobj < MAXO) {
@@ -373,6 +394,23 @@ static int compare(struct fs_vol *v, const struct obj *o, int n, int say)
     free(b); return bad + (say ? partial : 0);
 }
 
+/* Ce qu'une coupure a laisse de cote est-il rendu des la premiere ecriture ? */
+static int freed(void)
+{
+    static const uint16_t n[] = { 'q', 1, 'q' };
+    struct fs_info i; const uint8_t *d; uint64_t s, st; uint8_t b[8]; uint32_t l;
+    int e = fs_create(&vol, D(2), n, 3, 0, &i), k;
+    if (!e) e = fs_remove(&vol, D(2), n, 3);
+    if (e == HFSP_E_NOSPACE) return 1;
+    if (e) return 0;
+    if (vol.type != FS_APFS) return plain || hfsp_xattr(&vol.u.h, 2, "apfshfs.freeing", b, 8, &l) == HFSP_E_NOTFOUND;
+    for (k = 0; k < 10; k++) {
+        char t[] = "apfshfs.freeing.0"; t[16] = (char)('0' + k);
+        if (apfs_xattr(&vol.u.a, &vol.u.a.fs[numero - 1], 2, t, &d, &s, &st) != HFSP_E_NOTFOUND) return 0;
+    }
+    return 1;
+}
+
 struct snap { size_t at; struct obj *o; int n; };      /* at : ecriture a partir de laquelle cet etat est acquis */
 static struct snap *sn; static int nsn;
 static struct obj *prev; static int nprev;
@@ -431,7 +469,7 @@ int main(int c, char **v)
     plain = vol.type == FS_HFSP && vol.u.h.plain; nobj = 1; m[0].used = 1; m[0].dir = 1; m[0].cnid = 2;
     if (getenv("MORCEAUX")) { logging = 0; crumble(atoi(getenv("MORCEAUX"))); memcpy(base0, disk, size); }
     logging = cuts > 0; snap();
-    if (getenv("MORCEAUX")) reunite();
+    if (getenv("MORCEAUX") && !presser) reunite();
     for (i = 0; i < ops_n; i++) {
         long before = nflush;
         if (getenv("INSTANTANES") && i && !(i % (ops_n / (atoi(getenv("INSTANTANES")) + 1) + 1))) {
@@ -454,7 +492,7 @@ int main(int c, char **v)
         if (e == HFSP_E_NOSPACE) fs++; else if (e) DIE("operation %ld : %d", i, e);
         if (cuts && !rnd(25)) { e = fs_sync(&vol); if (e) DIE("validation %d", e); }
         /* validation faite pendant l'operation : celui d'avant l'operation, celui d'apres, ou les deux */
-        if (cuts && nflush != before) { snap_of(prev, nprev); if (!fs_is_dirty(&vol)) snap(); }
+        if (cuts && nflush != before) { snap_of(prev, nprev); snap(); if (fs_is_dirty(&vol)) sn[nsn - 1].at = SIZE_MAX; }     /* SIZE_MAX : peut-etre acquis */
         if (!rnd((uint32_t)(ops_n / 4 + 1)) && (e = compare(&vol, m, nobj, 1))) DIE("%d ecarts apres %ld operations", e, i);
     }
     if (oom) printf("%d operations annulees faute de memoire\n", oom);
@@ -499,9 +537,10 @@ int main(int c, char **v)
         { int r; for (r = 0; r < 2; r++) {
             int q, w = -1;
             if (r && (e = fs_rw_begin(&vol, sec, 134435288000000000ull, 3600))) { fprintf(stderr, "reprise %d\n", e); ok = 0; break; }
-            for (q = s; q < nsn && q <= s + 2; q++) if (!compare(&vol, sn[q].o, sn[q].n, 0) && partial <= 1) { w = q; break; }
+            if (r && presser && !freed()) { fprintf(stderr, "des blocs attendent encore\n"); ok = 0; break; }
+            for (q = s; q < nsn && q <= s + 3; q++) if (!compare(&vol, sn[q].o, sn[q].n, 0) && partial <= 1) { w = q; break; }
             ok = w >= 0; if (!ok) break; } }
-        if (!ok) { bad++; fprintf(stderr, "coupure %ld a %zu/%zu (validation %d) : etat inattendu\n", k, at, nw, s); compare(&vol, sn[s].o, sn[s].n, 1); }
+        if (!ok) { bad++; fprintf(stderr, "coupure %ld a %zu/%zu (validation %d) : etat inattendu\n", k, at, nw, s); for (int q = s; q < nsn && q <= s + 3; q++) { fprintf(stderr, "etat %d, acquis a %zu :\n", q, sn[q].at); compare(&vol, sn[q].o, sn[q].n, 1); } }
         if ((e = fs_rw_end(&vol))) { bad++; fprintf(stderr, "fermeture %d\n", e); }
         fs_unmount(&vol);
         if (k < 12) { snprintf(p, sizeof(p), "%s.coup%ld", v[1], k); f = fopen(p, "wb"); fwrite(disk, 1, size, f); fclose(f); }

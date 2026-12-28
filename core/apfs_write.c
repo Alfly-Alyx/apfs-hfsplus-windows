@@ -685,11 +685,37 @@ static int first_name(struct apfs_ct *c, struct apfs_fs *f, struct ap_ino *n)
 }
 
 /* Efface un flux d'attribut etendu. */
+static int xattr_stream(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, uint64_t stream, uint64_t size, uint64_t alloc);
+
+/* Un flux trop morcele pour etre rendu en une operation est mis de cote : un attribut de la racine le tient, et il est rendu ensuite
+ * par etapes (tidy). Apres une coupure, la premiere ecriture reprend. Les cinq derniers noms : flux dont un bloc peut servir deux fois. */
+#define ASIDE 10
+static const char *aside_name(char *b, uint32_t k)
+{
+    memcpy(b, "apfshfs.freeing.0", 18);
+    b[16] = (char)('0' + k);
+    return b;
+}
+
 static int stream_drop(struct apfs_ct *c, struct apfs_fs *f, uint64_t stream, int cl)
 {
-    uint64_t alloc = 0, holes = 0;
-    int e = ext_cut(c, f, stream, 0, 0, 4000, cl, &alloc, &holes);
-    return e ? e : alloc ? HFSP_E_UNSUPPORTED : HFSP_OK;
+    uint64_t alloc = 0, holes = 0, off = 0, size, s;
+    uint32_t n = 0, k;
+    const uint8_t *d;
+    struct ext x;
+    char name[18];
+    int e = HFSP_OK;
+    while (n <= batch(c) && !(e = ext_ge(c, f, stream, off, &x))) { off = x.off + 1; n++; }
+    if (e && e != HFSP_E_NOTFOUND) return e;
+    if (e) return ext_cut(c, f, stream, 0, 0, n + 1, cl, &alloc, &holes);
+    e = ext_le(c, f, stream, LEN_MASK, &x);
+    for (k = cl ? ASIDE / 2 : 0; !e && k < (cl ? ASIDE : ASIDE / 2); k++) {
+        e = apfs_xattr(c, f, APFS_ROOT_ID, aside_name(name, k), &d, &size, &s);
+        if (e != HFSP_E_NOTFOUND) continue;
+        f->tidy = 0;
+        return xattr_stream(c, f, APFS_ROOT_ID, name, stream, x.off + x.len, x.off + x.len);
+    }
+    return e ? e : HFSP_E_NOSPACE;
 }
 
 /* Efface un objet qui n'a plus de nom. */
@@ -851,47 +877,98 @@ static int do_part(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t w
     return xattr_stream(c, f, id, part, *stream, alloc, alloc);
 }
 
+/* Rend, par la fin, une partie de ce qui depasse keep dans un attribut ; l'attribut aussi s'il n'en reste rien. */
+static int do_shrink(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, uint64_t keep, int cl, int *more)
+{
+    const uint8_t *d;
+    uint64_t size, stream, alloc = 0, holes = 0;
+    int e = apfs_xattr(c, f, id, name, &d, &size, &stream);
+    *more = 0;
+    if (e == HFSP_E_NOTFOUND) return HFSP_OK;
+    if (e) return e;
+    if (!stream) return xattr_del(c, f, id, name);
+    e = ext_cut(c, f, stream, LEN_MASK, keep, batch(c), cl, &alloc, &holes);
+    if (e) return e;
+    *more = alloc > keep;
+    return alloc ? xattr_stream(c, f, id, name, stream, alloc, alloc) : xattr_del(c, f, id, name);
+}
+
+/* Finit de rendre ce que stream_drop a mis de cote. Un echec laisse le reste a l'ecriture suivante. */
+static void tidy(struct apfs_ct *c, struct apfs_fs *f)
+{
+    char name[18];
+    uint32_t k;
+    int e = HFSP_OK;
+    if (f->tidy) return;
+    f->tidy = 1;
+    for (k = 0; !e && k < ASIDE; k++) {
+        int more = 1;
+        aside_name(name, k);
+        while (!e && more) AP_RUN(c, e, do_shrink(c, f, APFS_ROOT_ID, name, 0, k >= ASIDE / 2, &more));
+    }
+    if (e) f->tidy = 0;
+}
+
 /* L'inverse de do_unpacked. attr : quatre octets, puis l'en-tete et au besoin le contenu. packed : octets dans la branche de ressources. */
-static int do_packed(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, uint8_t *attr, uint32_t len, uint64_t packed)
+static int do_packed(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, uint8_t *attr, uint32_t len, uint64_t packed, int *renamed)
 {
     struct ap_tree t = ap_cat(f);
     struct file x;
     struct ext p;
     const uint8_t *d;
-    uint64_t off = 0, stream = 0, part_size, old, alloc = 0, none = 0, keep = up(c, packed), parent;
-    uint32_t refs, n = 0;
+    uint64_t stream = 0, part_size, old, alloc = 0, none = 0, keep = up(c, packed), parent;
+    uint32_t refs;
     uint8_t k[8];
     int e = file_read(c, f, id, &x);
     if (e) return e;
     if (x.size != size || (le16(x.n.v + IN_MODE) & 0xf000) != 0x8000 || (le32(x.n.v + IN_BSD) & 0x20)) return HFSP_E_INVAL;
-    e = refs_get(c, f, x.stream, &refs);
-    while (!e && refs <= 1 && !(e = ext_ge(c, f, x.stream, off, &p))) { off = p.off + 1; if (++n > batch(c)) return HFSP_E_UNSUPPORTED; }
-    if (e && e != HFSP_E_NOTFOUND) return e;
     old = x.stream; parent = le64(x.n.v + IN_PARENT);
-    e = field_set(c, &x.n, X_DSTREAM, 0x20, NULL, 0);
+    e = refs_get(c, f, old, &refs);
+    if (!e && refs > 1) e = refs_set(c, f, old, refs - 1);      /* l'ancien sert encore a un clone */
+    else if (!e) {
+        e = stream_drop(c, f, old, cloned(&x));
+        if (!e && refs) e = ap_del(c, &t, k, key8(k, old, K_DSTREAM));
+        if (!e) e = ext_ge(c, f, old, 0, &p);
+        if (e == HFSP_E_NOTFOUND) e = HFSP_OK;
+        else if (!e) {                                          /* mis de cote : ce numero est encore pris */
+            refs = 2;
+            *renamed = !cloned(&x);
+            x.flags |= I_EVER_CLONED;                           /* seule raison admise d'avoir un autre numero */
+        }
+    }
+    if (!e) e = field_set(c, &x.n, X_DSTREAM, 0x20, NULL, 0);
     if (!e) e = field_set(c, &x.n, X_SPARSE, 0x28, NULL, 0);
+    if (e) return e;
     x.flags = (x.flags & ~(I_SPARSE | (packed ? I_NO_RSRC : 0))) | I_PLAIN_SIZE | (packed ? I_RSRC : 0);
     put64(x.n.v + IN_FLAGS, x.flags); put64(x.n.v + IN_PLAIN, size);
     put32(x.n.v + IN_BSD, le32(x.n.v + IN_BSD) | 0x20);
-    if (refs > 1) put64(x.n.v + IN_STREAM, f->s.next_id++);     /* l'ancien sert encore a un clone */
+    if (refs > 1) put64(x.n.v + IN_STREAM, f->s.next_id++);
     touch_time(c, &x.n, 0);
-    if (!e) e = ino_store(c, f, &x.n);
-    if (e) return e;
-    if (refs > 1) e = refs_set(c, f, old, refs - 1);
-    else {
-        e = stream_drop(c, f, old, cloned(&x));
-        if (!e && refs) e = ap_del(c, &t, k, key8(k, old, K_DSTREAM));
-    }
+    e = ino_store(c, f, &x.n);
     if (!e) e = size_stats(c, f, parent, -(int64_t)size);
     if (!e && packed) {
         e = apfs_xattr(c, f, id, part, &d, &part_size, &stream);
         if (!e && (!stream || part_size < packed)) e = HFSP_E_INVAL;
-        if (!e) e = ext_cut(c, f, stream, packed, keep, 4000, 0, &alloc, &none);
-        if (!e && alloc != keep) e = HFSP_E_UNSUPPORTED;
+        if (!e) e = ext_cut(c, f, stream, packed, keep, 1, 0, &alloc, &none);   /* deja coupe par apfs_packed */
+        if (!e && alloc != keep) e = HFSP_E_INVAL;
         if (!e) e = xattr_del(c, f, id, part);
         if (!e) e = xattr_stream(c, f, id, "com.apple.ResourceFork", stream, packed, keep);
     }
     return e ? e : xattr_put(c, f, id, "com.apple.decmpfs", 2, attr, len);
+}
+
+/* Un fichier compresse dont l'ancien contenu a fini d'etre rendu reprend son numero. */
+static int do_renumber(struct apfs_ct *c, struct apfs_fs *f, uint64_t id)
+{
+    struct file x;
+    struct ext p;
+    int e = file_read(c, f, id, &x);
+    if (e || x.size || x.alloc) return e ? e : HFSP_E_INVAL;
+    e = ext_ge(c, f, id, 0, &p);
+    if (e != HFSP_E_NOTFOUND) return e ? e : HFSP_E_INVAL;
+    put64(x.n.v + IN_STREAM, id);
+    put64(x.n.v + IN_FLAGS, x.flags & ~I_EVER_CLONED);
+    return ino_store(c, f, &x.n);
 }
 
 static int do_mark(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, int on)
@@ -1211,6 +1288,7 @@ static int allowed(struct apfs_ct *c, struct apfs_fs *f)
 {
     if (f->err) return f->err;
     if (!c->w || f->ro) return HFSP_E_READONLY;
+    tidy(c, f);
     return HFSP_OK;
 }
 
@@ -1252,40 +1330,20 @@ int apfs_swap(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint1
     return e ? e : apfs_get(c, f, id, out);
 }
 
-/* Fichier trop morcele pour partir en une operation : ses blocs sont rendus avant, a partir de la fin. */
-static int empty_first(struct apfs_ct *c, struct apfs_fs *f, uint64_t dir, const uint16_t *name, uint32_t len)
-{
-    struct apfs_info i;
-    struct ext x;
-    uint64_t off = 0;
-    uint32_t n = 0, refs;
-    int e = apfs_lookup(c, f, dir, name, len, &i, NULL, NULL);
-    if (e == HFSP_E_NOTFOUND) return HFSP_OK;
-    if (e || i.kind != HFSP_FILE || i.links > 1 || i.compressed) return e;
-    e = refs_get(c, f, i.stream, &refs);
-    if (e || refs > 1) return e;
-    while (n <= batch(c) && !(e = ext_ge(c, f, i.stream, off, &x))) { off = x.off + 1; n++; }
-    if (e && e != HFSP_E_NOTFOUND) return e;
-    return n <= batch(c) ? HFSP_OK : apfs_set_size(c, f, i.id, 0, &i);
-}
-
 int apfs_remove(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len)
 {
     int e = allowed(c, f);
-    if (!e) e = empty_first(c, f, parent, name, len);
     if (!e) AP_RUN(c, e, do_remove(c, f, parent, name, len));
+    if (!e) tidy(c, f);
     return e;
 }
 
 int apfs_rename(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len,
                 uint64_t to, const uint16_t *nname, uint32_t nlen, int replace)
 {
-    struct apfs_info s, d;
     int e = allowed(c, f);
-    if (e) return e;
-    if (replace && !apfs_lookup(c, f, parent, name, len, &s, NULL, NULL) && !apfs_lookup(c, f, to, nname, nlen, &d, NULL, NULL) &&
-        s.id != d.id && s.kind != HFSP_DIR) e = empty_first(c, f, to, nname, nlen);
     if (!e) AP_RUN(c, e, do_rename(c, f, parent, name, len, to, nname, nlen, replace));
+    if (!e) tidy(c, f);
     return e;
 }
 
@@ -1341,6 +1399,7 @@ int apfs_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t si
     if (e) return e;
     AP_RUN(c, e, do_unpacked(c, f, id, size, rsrc));
     if (e) (void)apfs_set_size(c, f, id, 0, out);       /* toujours compresse : rendre ses blocs */
+    else tidy(c, f);
     return e ? e : apfs_get(c, f, id, out);
 }
 
@@ -1356,8 +1415,11 @@ int apfs_part_drop(struct apfs_ct *c, struct apfs_fs *f, uint64_t id) { return a
 int apfs_packed(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, uint8_t *attr, uint32_t len, uint64_t packed,
                 struct apfs_info *out)
 {
-    int e = allowed(c, f);
-    if (!e) AP_RUN(c, e, do_packed(c, f, id, size, attr, len, packed));
+    int e = allowed(c, f), more = 1, renamed = 0;
+    while (!e && more && packed) AP_RUN(c, e, do_shrink(c, f, id, part, up(c, packed), 0, &more));
+    if (!e) AP_RUN(c, e, (renamed = 0, do_packed(c, f, id, size, attr, len, packed, &renamed)));
+    if (!e) tidy(c, f);
+    if (!e && renamed && f->tidy) { int e2; AP_RUN(c, e2, do_renumber(c, f, id)); (void)e2; }
     return e ? e : apfs_get(c, f, id, out);
 }
 
@@ -1365,6 +1427,7 @@ int apfs_mark(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *nam
 {
     int e = allowed(c, f);
     if (!e) AP_RUN(c, e, do_mark(c, f, id, name, on));
+    if (!e) tidy(c, f);
     return e;
 }
 

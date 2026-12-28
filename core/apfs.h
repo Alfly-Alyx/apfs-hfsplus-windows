@@ -41,6 +41,7 @@ struct apfs_fs {
     uint8_t fold, hashed;       /* casse ignoree ; noms ranges par empreinte */
     uint8_t prealloc;           /* les plages au-dela de la taille portent un drapeau */
     uint8_t dirty, relabel;
+    uint8_t tidy;               /* rien n'attend d'etre rendu */
     uint8_t strange;            /* utilise une fonction inconnue ici : jamais modifie, ni annonce abime, ni repare */
     struct xts_key *key;        /* volume chiffre et deverrouille */
     struct apfs_where *map;     /* verification seulement */
