@@ -882,7 +882,7 @@ static int open_checkpoint(struct apfs_ct *c, const uint8_t *sb)
 {
     uint64_t inc = le64(sb + 64);
     uint32_t i, max = le32(sb + 180);
-    int e;
+    int e, lost;
     c->xid = le64(sb + 16);
     if (inc & ~2ull) return HFSP_E_UNSUPPORTED;     /* Fusion, ou version inconnue */
     /* Fonctions facultatives, taille du conteneur en cours de changement. */
@@ -897,14 +897,23 @@ static int open_checkpoint(struct apfs_ct *c, const uint8_t *sb)
     if (!c->nfs) return HFSP_E_UNSUPPORTED;         /* conteneur sans volume */
     c->fs = c->ops->alloc(c->ctx, c->nfs * sizeof(*c->fs));
     if (!c->fs) return HFSP_E_NOMEM;
+again:
     memset(c->fs, 0, c->nfs * sizeof(*c->fs));
-    c->nfs = 0;
+    c->nfs = 0; lost = 0;
     for (i = 0; i < max; i++) {
         struct apfs_fs *f = &c->fs[c->nfs];
         if (!le64(sb + 184 + 8 * i)) continue;
         f->err = ap_fs_open(c, f, le64(sb + 184 + 8 * i));
         if (f->err == HFSP_E_NOMEM || f->err == HFSP_E_IO) return f->err;
+        lost |= f->err == HFSP_E_CORRUPT;
         c->nfs++;
+    }
+    /* Verification : l'en-tete d'un volume se retrouve sans la table ; un point de controle plus ancien ferait perdre des fichiers. */
+    if (lost && c->rescue && !c->map) {
+        for (i = 0; i < c->nfs; i++) if (c->fs[i].map) c->ops->free(c->ctx, c->fs[i].map);
+        e = c->rescue(c, NULL, 0);
+        if (e) return e;
+        goto again;
     }
     for (i = 0; i < c->nfs; i++) if (c->fs[i].err != HFSP_E_CORRUPT) break;
     if (i == c->nfs) return HFSP_E_CORRUPT;
@@ -975,7 +984,9 @@ int apfs_mount_below(struct apfs_ct *c, const struct hfsp_ops *ops, void *ctx, u
         e = open_checkpoint(c, sb);
         c->older = best != first || below != ~0ull;
         if (e != HFSP_E_CORRUPT) break;
+        for (i = 0; c->fs && i < c->nfs; i++) if (c->fs[i].map) ops->free(ctx, c->fs[i].map);
         if (c->fs) { ops->free(ctx, c->fs); c->fs = NULL; }
+        if (c->map) { ops->free(ctx, c->map); c->map = NULL; }
         c->nfs = 0;
     }
 out:
