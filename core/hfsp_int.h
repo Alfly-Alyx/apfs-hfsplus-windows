@@ -67,11 +67,8 @@ struct hfsp_w {
     uint8_t *io;                /* tampon d'ecriture groupee */
     uint8_t *nb;                /* 4 noeuds */
     uint8_t *bm;                /* tampon de la carte */
-#ifdef ESSAI_ALIAS          /* les attributs que l'essai ecrit sont plus longs */
-    uint8_t rec[1200], ents[8192];
-#else
-    uint8_t rec[1200], ents[3 * 560];
-#endif
+    uint8_t rec[1200];
+    uint8_t ents[8192];         /* enregistrement a placer (un attribut peut etre long), ou trois cles d'index */
 };
 #define HI_IO (128u * 1024)
 

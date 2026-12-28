@@ -11,4 +11,7 @@ int    pack_known(uint32_t method, int *inside);
 size_t pack_scratch(void);      /* memoire de travail a fournir */
 /* Rend exactement out_len octets, ou autre chose que 0. */
 int    pack_chunk(uint32_t method, const uint8_t *in, uint32_t len, uint8_t *out, uint32_t out_len, void *scratch);
+/* L'inverse, pour les methodes 3 et 4 : enveloppe zlib. deflate_chunk rend le nombre d'octets, ou 0 s'il en faut plus de max. */
+size_t   deflate_scratch(void);
+uint32_t deflate_chunk(const uint8_t *in, uint32_t len, uint8_t *out, uint32_t max, void *scratch);
 #endif

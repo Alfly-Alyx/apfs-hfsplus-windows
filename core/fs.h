@@ -94,6 +94,19 @@ void fs_pack_close(struct fs_vol *v, struct fs_pack *p);
 /* En fait un fichier ordinaire de meme contenu, comme macOS a l'ouverture en ecriture. Coupe en route, le fichier
  * reste compresse et lisible ; sa date ne change pas. */
 int  fs_unpack(struct fs_vol *v, struct fs_info *i);
+/* L'inverse : compresse un fichier ordinaire, dont personne ne change le contenu entre temps, comme le fait macOS (zlib, methodes 3 et 4).
+ * Rien ne change avant fs_press_end, qui fait tout d'un coup et rend le nouvel etat dans *i ; i nul : abandonner. fs_press_end est a
+ * appeler des que fs_press_begin a reussi, meme apres une erreur. FS_NO_GAIN : le fichier n'y gagnerait aucun bloc. HFSP_E_UNSUPPORTED :
+ * trop grand, trop morcele, branche de ressources deja prise, ou volume sans attributs. */
+#define FS_NO_GAIN 1
+struct fs_press;
+int  fs_can_press(const struct fs_vol *v);
+int  fs_press_begin(struct fs_vol *v, const struct fs_info *i, struct fs_press **p);
+int  fs_press_step(struct fs_vol *v, struct fs_press *p, uint32_t chunks, int *done);     /* morceaux de 64 Kio */
+int  fs_press_end(struct fs_vol *v, struct fs_press *p, struct fs_info *i);
+/* Dossier dont les nouveaux fichiers sont a compresser : une marque a nous, sans effet pour macOS. */
+int  fs_marked(struct fs_vol *v, const struct fs_info *i);
+int  fs_mark(struct fs_vol *v, const struct fs_info *i, int on);
 void fs_map_free(struct fs_vol *v, struct fs_map *m);
 /* *disk = FS_HOLE : ces octets sont des zeros. */
 int  fs_map_offset(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *disk, uint64_t *run);

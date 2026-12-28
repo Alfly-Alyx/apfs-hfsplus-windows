@@ -748,23 +748,34 @@ static int object_drop(struct apfs_ct *c, struct apfs_fs *f, uint64_t id)
     return e;
 }
 
-/* Ote un attribut et ce qu'il occupe. */
-static int xattr_drop(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name)
+#define XKEY_MAX 64u
+static uint32_t xattr_key(uint8_t *key, uint64_t id, const char *name)
 {
-    struct ap_tree t = ap_cat(f);
-    const uint8_t *d;
-    uint64_t size, stream;
     uint32_t n = (uint32_t)strlen(name) + 1;
-    uint8_t key[64];
-    int e = apfs_xattr(c, f, id, name, &d, &size, &stream);
-    if (e) return e;
-    if (stream) e = stream_drop(c, f, stream, 0);
-    if (e) return e;
-    if (10 + n > sizeof(key)) return HFSP_E_INVAL;
+    if (10 + n > XKEY_MAX) return 0;
     key8(key, id, K_XATTR);
     put16(key + 8, n);
     memcpy(key + 10, name, n);
-    return ap_del(c, &t, key, 10 + n);
+    return 10 + n;
+}
+
+/* L'enregistrement seul. */
+static int xattr_del(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name)
+{
+    struct ap_tree t = ap_cat(f);
+    uint8_t key[XKEY_MAX];
+    uint32_t n = xattr_key(key, id, name);
+    return n ? ap_del(c, &t, key, n) : HFSP_E_INVAL;
+}
+
+/* Ote un attribut et ce qu'il occupe. */
+static int xattr_drop(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name)
+{
+    const uint8_t *d;
+    uint64_t size, stream;
+    int e = apfs_xattr(c, f, id, name, &d, &size, &stream);
+    if (!e && stream) e = stream_drop(c, f, stream, 0);
+    return e ? e : xattr_del(c, f, id, name);
 }
 
 /* Le contenu decompresse est dans les blocs du fichier : il devient un fichier ordinaire. */
@@ -786,6 +797,110 @@ static int do_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64
     if (!e) e = xattr_drop(c, f, id, "com.apple.decmpfs");
     if (!e && rsrc) e = xattr_drop(c, f, id, "com.apple.ResourceFork");
     return e;
+}
+
+/* rec : quatre octets a remplir, puis la valeur. */
+static int xattr_put(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, uint32_t flags, uint8_t *rec, uint32_t len)
+{
+    struct ap_tree t = ap_cat(f);
+    uint8_t key[XKEY_MAX];
+    uint32_t n = xattr_key(key, id, name);
+    put16(rec, flags); put16(rec + 2, len);
+    return n ? ap_put(c, &t, key, n, rec, 4 + len) : HFSP_E_INVAL;
+}
+
+/* Attribut dont la valeur est un flux : 1. */
+static int xattr_stream(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, uint64_t stream, uint64_t size, uint64_t alloc)
+{
+    uint8_t v[52];
+    memset(v, 0, sizeof(v));
+    put64(v + 4, stream); put64(v + 12, size); put64(v + 20, alloc);
+    put64(v + 28, f->key ? CRYPTO_SOFT : 0); put64(v + 36, size);
+    return xattr_put(c, f, id, name, 1, v, 48);
+}
+
+/* Le contenu compresse se prepare dans un attribut a part. Une coupure le laisse la, sans effet, jusqu'a l'essai suivant. */
+static const char part[] = "apfshfs.partial";
+
+static int do_part(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t want, uint64_t *stream, int *more)
+{
+    const uint8_t *d;
+    uint64_t size, alloc = 0;
+    struct ext p;
+    uint32_t i;
+    int e = apfs_xattr(c, f, id, part, &d, &size, stream);
+    if (e && e != HFSP_E_NOTFOUND) return e;
+    if (e) *stream = f->s.next_id++;
+    else if (!*stream) return HFSP_E_CORRUPT;
+    for (i = 0; ; i++) {
+        struct ext a = { 0, 0, 0, 0 };
+        uint64_t goal = 0, got;
+        e = ext_le(c, f, *stream, LEN_MASK, &p);
+        if (e && e != HFSP_E_NOTFOUND) return e;
+        if (!e) { alloc = p.off + p.len; goal = p.phys + p.len / c->block_size; }
+        if (i == RUNS_PER_OP || alloc >= want) break;
+        e = ap_alloc(c, f, (want - alloc) / c->block_size, 1, goal, &a.phys, &got);
+        if (e == HFSP_E_NOSPACE && i) break;
+        a.off = alloc; a.len = got * c->block_size;
+        a.crypto = f->key ? a.phys : 0;
+        if (!e) e = phys_new(c, f, a.phys, got, *stream);
+        if (!e) e = ext_join(c, f, *stream, LEN_MASK, &a);
+        if (e) return e;
+    }
+    *more = alloc < want;
+    return xattr_stream(c, f, id, part, *stream, alloc, alloc);
+}
+
+/* L'inverse de do_unpacked. attr : quatre octets, puis l'en-tete et au besoin le contenu. packed : octets dans la branche de ressources. */
+static int do_packed(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, uint8_t *attr, uint32_t len, uint64_t packed)
+{
+    struct ap_tree t = ap_cat(f);
+    struct file x;
+    struct ext p;
+    const uint8_t *d;
+    uint64_t off = 0, stream = 0, part_size, old, alloc = 0, none = 0, keep = up(c, packed), parent;
+    uint32_t refs, n = 0;
+    uint8_t k[8];
+    int e = file_read(c, f, id, &x);
+    if (e) return e;
+    if (x.size != size || (le16(x.n.v + IN_MODE) & 0xf000) != 0x8000 || (le32(x.n.v + IN_BSD) & 0x20)) return HFSP_E_INVAL;
+    e = refs_get(c, f, x.stream, &refs);
+    while (!e && refs <= 1 && !(e = ext_ge(c, f, x.stream, off, &p))) { off = p.off + 1; if (++n > batch(c)) return HFSP_E_UNSUPPORTED; }
+    if (e && e != HFSP_E_NOTFOUND) return e;
+    old = x.stream; parent = le64(x.n.v + IN_PARENT);
+    e = field_set(c, &x.n, X_DSTREAM, 0x20, NULL, 0);
+    if (!e) e = field_set(c, &x.n, X_SPARSE, 0x28, NULL, 0);
+    x.flags = (x.flags & ~(I_SPARSE | (packed ? I_NO_RSRC : 0))) | I_PLAIN_SIZE | (packed ? I_RSRC : 0);
+    put64(x.n.v + IN_FLAGS, x.flags); put64(x.n.v + IN_PLAIN, size);
+    put32(x.n.v + IN_BSD, le32(x.n.v + IN_BSD) | 0x20);
+    if (refs > 1) put64(x.n.v + IN_STREAM, f->s.next_id++);     /* l'ancien sert encore a un clone */
+    touch_time(c, &x.n, 0);
+    if (!e) e = ino_store(c, f, &x.n);
+    if (e) return e;
+    if (refs > 1) e = refs_set(c, f, old, refs - 1);
+    else {
+        e = stream_drop(c, f, old, cloned(&x));
+        if (!e && refs) e = ap_del(c, &t, k, key8(k, old, K_DSTREAM));
+    }
+    if (!e) e = size_stats(c, f, parent, -(int64_t)size);
+    if (!e && packed) {
+        e = apfs_xattr(c, f, id, part, &d, &part_size, &stream);
+        if (!e && (!stream || part_size < packed)) e = HFSP_E_INVAL;
+        if (!e) e = ext_cut(c, f, stream, packed, keep, 4000, 0, &alloc, &none);
+        if (!e && alloc != keep) e = HFSP_E_UNSUPPORTED;
+        if (!e) e = xattr_del(c, f, id, part);
+        if (!e) e = xattr_stream(c, f, id, "com.apple.ResourceFork", stream, packed, keep);
+    }
+    return e ? e : xattr_put(c, f, id, "com.apple.decmpfs", 2, attr, len);
+}
+
+static int do_mark(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, int on)
+{
+    uint8_t v[5];
+    v[4] = '1';
+    if (on) return xattr_put(c, f, id, name, 2, v, 1);
+    on = xattr_drop(c, f, id, name);
+    return on == HFSP_E_NOTFOUND ? HFSP_OK : on;
 }
 
 static int do_remove(struct apfs_ct *c, struct apfs_fs *f, uint64_t dir, const uint16_t *name, uint32_t len)
@@ -1227,6 +1342,30 @@ int apfs_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t si
     AP_RUN(c, e, do_unpacked(c, f, id, size, rsrc));
     if (e) (void)apfs_set_size(c, f, id, 0, out);       /* toujours compresse : rendre ses blocs */
     return e ? e : apfs_get(c, f, id, out);
+}
+
+int apfs_part(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t bytes, uint64_t *stream)
+{
+    int e = allowed(c, f), more = 1;
+    while (!e && more) AP_RUN(c, e, do_part(c, f, id, up(c, bytes), stream, &more));
+    return e;
+}
+
+int apfs_part_drop(struct apfs_ct *c, struct apfs_fs *f, uint64_t id) { return apfs_mark(c, f, id, part, 0); }
+
+int apfs_packed(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, uint8_t *attr, uint32_t len, uint64_t packed,
+                struct apfs_info *out)
+{
+    int e = allowed(c, f);
+    if (!e) AP_RUN(c, e, do_packed(c, f, id, size, attr, len, packed));
+    return e ? e : apfs_get(c, f, id, out);
+}
+
+int apfs_mark(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, int on)
+{
+    int e = allowed(c, f);
+    if (!e) AP_RUN(c, e, do_mark(c, f, id, name, on));
+    return e;
 }
 
 int apfs_own(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t from, uint64_t to, struct apfs_info *out)

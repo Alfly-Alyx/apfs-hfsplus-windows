@@ -206,8 +206,8 @@ static int change(struct apfs_ct *c, const struct ap_tree *t, struct path *p, ui
                   const struct ap_rec *add, uint32_t m)
 {
     struct ap_scratch *s = scratch(c, t);
-    struct ap_rec *r = s->rec, up[2];
-    uint8_t *x = p->page[d]->data, ref[2][8];
+    struct ap_rec *r = s->rec, up[3];
+    uint8_t *x = p->page[d]->data, ref[3][8];
     uint32_t n, i, bytes = 0, level = le16(x + 34);
     int e, first;
 
@@ -298,35 +298,44 @@ static int change(struct apfs_ct *c, const struct ap_tree *t, struct path *p, ui
         return change(c, t, p, d - 1, p->idx[d - 1], 1, up, 1);
     }
 
-    /* Partager en deux. Un ajout en fin de noeud laisse le premier plein : arbres remplis dans l'ordre. */
+    /* Partager en deux, ou en trois autour d'un enregistrement qui remplit presque un noeud. Un ajout en fin de noeud laisse le premier plein : arbres remplis dans l'ordre. */
     {
-        struct ap_page *a = p->page[d], *b;
-        uint64_t ra = p->ref[d], rb;
-        uint32_t cut = 0, best = ~0u, lb = 0, old = d ? 0 : 1;
+        struct ap_page *q = p->page[d];
+        uint64_t id = p->ref[d];
+        uint32_t cut[4] = { 0, 0, n, n }, best = ~0u, lb = 0, k, parts = 2, old = d ? 0 : 1;
         for (i = 1; i < n; i++) {
             uint32_t diff;
             lb += rec_bytes(t, &r[i - 1]);
             if (!fits(c, t, i, lb, 0, !level) || !fits(c, t, n - i, bytes - lb, 0, !level)) continue;
             diff = lb * 2 > bytes ? lb * 2 - bytes : bytes - lb * 2;
             if (at + m == n && m == 1 && i == n - 1) diff = 0;
-            if (diff < best) { best = diff; cut = i; }
+            if (diff < best) { best = diff; cut[1] = i; }
         }
-        if (!cut) return HFSP_E_UNSUPPORTED;
+        if (!cut[1]) {
+            parts = 3;
+            for (i = 0, k = 1, lb = 0; i < n; i++) {
+                uint32_t len = rec_bytes(t, &r[i]);
+                if (!fits(c, t, i + 1 - cut[k - 1], lb + len, 0, !level)) {
+                    if (k == 3 || !lb) return HFSP_E_UNSUPPORTED;
+                    cut[k++] = i;
+                    lb = 0;
+                }
+                lb += len;
+            }
+            if (k != 3) return HFSP_E_CORRUPT;
+        }
         /* Les pages neuves ne touchent pas a s : l'omap a son propre espace de travail. */
-        if (old) { e = node_new(c, t, x, &a, &ra); if (e) return e; }
-        e = node_new(c, t, x, &b, &rb);
-        if (e) return e;
-        pack(c, t, a->data, r, cut, level);
-        pack(c, t, b->data, r + cut, n - cut, level);
-        e = ap_node_rec(c, t, a->data, 0, &up[0]);
-        if (!e) e = ap_node_rec(c, t, b->data, 0, &up[1]);
-        if (e) return e;
-        put64(ref[0], ra); put64(ref[1], rb);
-        up[0].v = ref[0]; up[1].v = ref[1];
-        up[0].vlen = up[1].vlen = 8;
-        foot_add(c, p, 0, old ? 2 : 1);
-        if (!d) { pack(c, t, x, up, 2, level + 1); return level + 2 > APFS_DEPTH_MAX - 1 ? HFSP_E_UNSUPPORTED : HFSP_OK; }
-        return change(c, t, p, d - 1, p->idx[d - 1], 1, up, 2);
+        for (i = 0; i < parts; i++) {
+            if (i || old) { e = node_new(c, t, x, &q, &id); if (e) return e; }
+            pack(c, t, q->data, r + cut[i], cut[i + 1] - cut[i], level);
+            e = ap_node_rec(c, t, q->data, 0, &up[i]);
+            if (e) return e;
+            put64(ref[i], id);
+            up[i].v = ref[i]; up[i].vlen = 8;
+        }
+        foot_add(c, p, 0, (int32_t)(parts - 1 + old));
+        if (!d) { pack(c, t, x, up, parts, level + 1); return level + 2 > APFS_DEPTH_MAX - 1 ? HFSP_E_UNSUPPORTED : HFSP_OK; }
+        return change(c, t, p, d - 1, p->idx[d - 1], 1, up, parts);
     }
 }
 

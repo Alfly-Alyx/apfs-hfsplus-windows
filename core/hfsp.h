@@ -198,6 +198,15 @@ int  hfsp_set_size(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t 
 /* Fichier compresse : comme apfs_unpack et apfs_unpacked. */
 void hfsp_unpack(struct hfsp_vol *v, int on);
 int  hfsp_unpacked(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t size, int rsrc, struct hfsp_info *out);
+/* L'inverse, comme apfs_part, apfs_part_drop et apfs_packed : le contenu compresse se prepare dans la branche de ressources, dont la
+ * taille reste nulle jusque-la. *fork : cette branche. */
+int  hfsp_part(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t bytes, struct hfsp_fork *fork);
+int  hfsp_part_drop(struct hfsp_vol *v, uint32_t parent, uint32_t cnid);
+int  hfsp_packed(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t size, const uint8_t *attr, uint32_t len, uint64_t packed,
+                 struct hfsp_info *out);
+/* Plus longue valeur d'un attribut de ce nom ; 0 : ce volume n'en a pas. */
+uint32_t hfsp_attr_max(const struct hfsp_vol *v, const char *name);
+int  hfsp_mark(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, const char *name, int on);
 int  hfsp_set_used(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t size, struct hfsp_info *out);
 /* Nom du volume, forme Windows. */
 int  hfsp_set_label(struct hfsp_vol *v, const uint16_t *name, uint32_t len);

@@ -163,6 +163,15 @@ int  apfs_set_used(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t s
  * preparer ses blocs ; il reste compresse jusqu'a apfs_unpacked, qui fait tout d'un coup. */
 void apfs_unpack(struct apfs_ct *c, int on);
 int  apfs_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, int rsrc, struct apfs_info *out);
+/* L'inverse. apfs_part donne au moins bytes octets a un flux a part, ou ecrire le contenu compresse ; apfs_packed en fait la branche de
+ * ressources, pose l'attribut (attr : quatre octets libres, puis len octets) et rend les blocs du fichier, d'un coup. packed : octets
+ * ecrits dans ce flux, 0 : tout est dans l'attribut. HFSP_E_UNSUPPORTED : fichier trop morcele. */
+int  apfs_part(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t bytes, uint64_t *stream);
+int  apfs_part_drop(struct apfs_ct *c, struct apfs_fs *f, uint64_t id);
+int  apfs_packed(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, uint8_t *attr, uint32_t len, uint64_t packed,
+                 struct apfs_info *out);
+/* Pose ou retire un attribut qui n'est qu'une marque. */
+int  apfs_mark(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, int on);
 int  apfs_own(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t from, uint64_t to, struct apfs_info *out);
 int  apfs_set_info(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint32_t mask, const struct apfs_info *i);
 int  apfs_set_label(struct apfs_ct *c, struct apfs_fs *f, const uint16_t *name, uint32_t len);

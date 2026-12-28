@@ -443,7 +443,7 @@ static int by_id(struct fs_vol *v, uint32_t vol, uint64_t id, struct fs_info *o)
 
 /* Le lien mene-t-il a un dossier ? Windows veut le savoir avant de le suivre. */
 static int alias_target(struct fs_vol *v, const struct fs_info *i, uint16_t *t, uint32_t *len, int *dir);
-static void set_link(struct fs_vol *v, struct fs_info *i);
+static int set_link(struct fs_vol *v, struct fs_info *i);
 
 static int leads_to_dir(struct fs_vol *v, uint32_t vol, uint64_t parent, const uint16_t *target, uint32_t len)
 {
@@ -601,19 +601,22 @@ static int pack_head(const uint8_t *b, uint32_t len, uint32_t *method, uint64_t 
 }
 
 /* Taille du contenu : celle des donnees est nulle. */
-static void pack_size(struct fs_vol *v, struct fs_info *i)
+static int pack_size(struct fs_vol *v, struct fs_info *i)
 {
     const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
     void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
     uint8_t *b;
     uint32_t len, method;
     uint64_t size;
-    if (i->size) return;
-    b = ops->alloc(ctx, PACK_INSIDE_MAX);
-    if (!b) return;
-    if (!pack_attr(v, i, b, PACK_INSIDE_MAX, &len) && !pack_head(b, len, &method, &size)) i->size = size;
+    int e;
     if (v->type == FS_HFSP) i->alloc = (uint64_t)i->rsrc.blocks * v->block_size;
+    if (i->size) return HFSP_OK;
+    b = ops->alloc(ctx, PACK_INSIDE_MAX);
+    if (!b) return HFSP_E_NOMEM;
+    e = pack_attr(v, i, b, PACK_INSIDE_MAX, &len);
+    if (!e && !pack_head(b, len, &method, &size)) i->size = size;
     ops->free(ctx, b);
+    return e == HFSP_E_NOMEM ? e : HFSP_OK;             /* sinon, c'est la lecture du contenu qui dira l'erreur */
 }
 
 /* Position des morceaux dans la branche de ressources. */
@@ -918,7 +921,7 @@ static int alias_target(struct fs_vol *v, const struct fs_info *i, uint16_t *t, 
     *len = w->n;
     if (t) memcpy(t, w->path, w->n * sizeof(*t));
     w->cur = w->hit;
-    if (w->cur.kind == HFSP_SYMLINK) set_link(v, &w->cur);
+    if (w->cur.kind == HFSP_SYMLINK) (void)set_link(v, &w->cur);
     *dir = w->cur.kind == HFSP_DIR || w->cur.link == FS_LINK_DIR;
 out:
     ops->free(ctx, w);
@@ -942,24 +945,25 @@ int fs_read_link(struct fs_vol *v, const struct fs_info *i, uint16_t *t, uint32_
     return HFSP_OK;
 }
 
-static void set_link(struct fs_vol *v, struct fs_info *i)
+/* Seul le manque de memoire est une erreur : le reste laisse un fichier ordinaire. */
+static int set_link(struct fs_vol *v, struct fs_info *i)
 {
     const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
     void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
     uint16_t *t;
     uint32_t n;
     int form;
-    if (i->compressed && i->kind == HFSP_FILE) { pack_size(v, i); return; }
+    if (i->compressed && i->kind == HFSP_FILE) return pack_size(v, i);
     if (i->alias && i->kind == HFSP_FILE) {
         int dir;
-        if (alias_target(v, i, NULL, &n, &dir)) return;         /* cible ailleurs ou perdue : fichier ordinaire */
+        if (alias_target(v, i, NULL, &n, &dir)) return HFSP_OK;         /* cible ailleurs ou perdue : fichier ordinaire */
         i->kind = HFSP_SYMLINK; i->link = dir ? FS_LINK_DIR : FS_LINK_FILE;
         i->size = i->alloc = 0;
-        return;
+        return HFSP_OK;
     }
-    if (i->kind != HFSP_SYMLINK) return;
+    if (i->kind != HFSP_SYMLINK) return HFSP_OK;
     t = ops->alloc(ctx, FS_LINK_MAX * sizeof(*t));
-    if (!t) return;
+    if (!t) return HFSP_E_NOMEM;
     if (!read_link(v, i, t, &n, &form)) {
         /* Une barre finale dit qu'il s'agit d'un dossier, meme si la cible manque. */
         i->link = form == FS_TO_JUNCTION || t[n - 1] == '\\' || (form == FS_TO_HERE && leads_to_dir(v, i->vol, i->parent, t, n))
@@ -967,13 +971,14 @@ static void set_link(struct fs_vol *v, struct fs_info *i)
         i->size = i->alloc = 0;
     }
     ops->free(ctx, t);
+    return HFSP_OK;
 }
 
 int fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
               struct fs_info *out, uint16_t *real, uint16_t *real_len)
 {
     int e = v->broken ? HFSP_E_CORRUPT : v->shut ? v->shut : lookup(v, dir, name, len, out, real, real_len);
-    if (!e) set_link(v, out);
+    if (!e) e = set_link(v, out);
     return e;
 }
 
@@ -981,7 +986,7 @@ int fs_readdir(struct fs_vol *v, const struct fs_info *dir, struct fs_pos *pos,
                uint16_t *name, uint16_t *len, struct fs_info *out)
 {
     int e = v->broken ? HFSP_E_CORRUPT : v->shut ? v->shut : next_entry(v, dir, pos, name, len, out);
-    if (!e) set_link(v, out);
+    if (!e) e = set_link(v, out);
     return e;
 }
 
@@ -1313,6 +1318,256 @@ int fs_unpack(struct fs_vol *v, struct fs_info *i)
     return HFSP_OK;
 }
 
+/* ---- compression, dans un format que tout macOS depuis 10.6 lit ------------- */
+
+#define PRESS_STEP   (1u << 20)     /* place demandee a la fois */
+#define PRESS_INSIDE 3802u          /* attribut entier : limite de macOS */
+#define PRESS_TAIL   50u            /* fin de la branche de ressources : son repertoire */
+
+struct fs_press {
+    struct fs_info i;
+    struct fs_map src, dst;
+    uint8_t src_on, dst_on, inside;
+    uint32_t chunks, next, inside_len, head_len, held;      /* held : octets en attente dans tail */
+    uint64_t at, room, limit;                               /* at : octets deja places ; tail commence a at - held */
+    uint8_t *in, *out, *head, *tail, *attr;
+    void *work, *check;
+};
+
+static void press_free(struct fs_vol *v, struct fs_press *p)
+{
+    const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
+    void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx, *b[7];
+    int k;
+    if (p->src_on) fs_map_free(v, &p->src);
+    if (p->dst_on) fs_map_free(v, &p->dst);
+    b[0] = p->in; b[1] = p->out; b[2] = p->head; b[3] = p->tail; b[4] = p->attr; b[5] = p->work; b[6] = p->check;
+    for (k = 0; k < 7; k++) if (b[k]) ops->free(ctx, b[k]);
+    ops->free(ctx, p);
+}
+
+static int part_drop(struct fs_vol *v, const struct fs_info *i)
+{
+    int e = v->type == FS_APFS ? apfs_part_drop(&v->u.a, vol_of(v, i), i->id) : hfsp_part_drop(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id);
+    refresh(v);
+    return e;
+}
+
+int fs_press_begin(struct fs_vol *v, const struct fs_info *i, struct fs_press **out)
+{
+    const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
+    void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
+    struct fs_press *p;
+    uint32_t bs = v->block_size, max = PRESS_INSIDE;
+    int e = can_write(v, i);
+    if (e) return e;
+    if (i->kind != HFSP_FILE || i->compressed || i->alias || i->link || i->locked) return HFSP_E_INVAL;
+    if (!i->size) return FS_NO_GAIN;
+    if (i->size > 0xf0000000u) return HFSP_E_UNSUPPORTED;                       /* positions sur 32 bits */
+    if (v->type == FS_APFS) {
+        const uint8_t *d;
+        uint64_t size, stream;
+        e = apfs_xattr(&v->u.a, vol_of(v, i), i->id, "com.apple.ResourceFork", &d, &size, &stream);
+        if (e == HFSP_E_NOTFOUND) e = apfs_xattr(&v->u.a, vol_of(v, i), i->id, "com.apple.decmpfs", &d, &size, &stream);
+        if (e != HFSP_E_NOTFOUND) return e ? e : HFSP_E_UNSUPPORTED;            /* la place est prise */
+        e = part_drop(v, i);
+    } else {
+        struct hfsp_fork f;
+        uint32_t room = hfsp_attr_max(&v->u.h, "com.apple.decmpfs");
+        if (room < 512) return HFSP_E_UNSUPPORTED;
+        if (room < max) max = room;
+        e = hfsp_part(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id, 0, &f);
+        if (!e && f.size) return HFSP_E_UNSUPPORTED;
+        if (!e && f.blocks) e = part_drop(v, i);
+    }
+    if (e) return e;
+    p = ops->alloc(ctx, sizeof(*p));
+    if (!p) return HFSP_E_NOMEM;
+    memset(p, 0, sizeof(*p));
+    p->i = *i;
+    p->chunks = (uint32_t)((i->size + PACK_CHUNK - 1) / PACK_CHUNK);
+    p->inside_len = max;
+    p->at = 0x104 + 4 + 8ull * p->chunks;
+    p->head_len = (uint32_t)((p->at + bs - 1) / bs * bs);
+    p->limit = (i->size + bs - 1) / bs * bs;
+    p->in = ops->alloc(ctx, PACK_CHUNK); p->out = ops->alloc(ctx, PACK_CHUNK + 1);
+    p->head = ops->alloc(ctx, p->head_len); p->tail = ops->alloc(ctx, bs + PACK_CHUNK + 1 + PRESS_TAIL + bs);
+    p->attr = ops->alloc(ctx, 4 + PRESS_INSIDE); p->work = ops->alloc(ctx, deflate_scratch()); p->check = ops->alloc(ctx, pack_scratch());
+    e = p->in && p->out && p->head && p->tail && p->attr && p->work && p->check ? fs_map_file(v, i, &p->src) : HFSP_E_NOMEM;
+    p->src_on = !e;
+    if (e) { press_free(v, p); return e; }
+    memset(p->head, 0, p->head_len);
+    *out = p;
+    return HFSP_OK;
+}
+
+/* Blocs entiers. b est chiffre sur place, si le volume l'est. */
+static int press_write(struct fs_vol *v, struct fs_press *p, uint64_t at, uint8_t *b, uint32_t len)
+{
+    const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
+    void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
+    int e = HFSP_OK;
+    if (at + len > p->limit - v->block_size) return FS_NO_GAIN;
+    if (at + len > p->room) {
+        uint64_t want = at + len + PRESS_STEP;
+        if (want > p->limit - v->block_size) want = p->limit - v->block_size;
+        if (p->dst_on) { fs_map_free(v, &p->dst); p->dst_on = 0; }
+        if (v->type == FS_APFS) {
+            struct apfs_info a;
+            memset(&a, 0, sizeof(a));
+            e = apfs_part(&v->u.a, vol_of(v, &p->i), p->i.id, want, &a.stream);
+            a.size = a.alloc = want;
+            if (!e) e = apfs_map_file(&v->u.a, vol_of(v, &p->i), &a, &p->dst.u.a);
+        } else {
+            struct hfsp_fork f;
+            e = hfsp_part(&v->u.h, (uint32_t)p->i.parent, (uint32_t)p->i.id, want, &f);
+            f.size = want;
+            if (!e) e = hfsp_map_fork(&v->u.h, (uint32_t)p->i.id, 0xff, &f, &p->dst.u.h);
+        }
+        refresh(v);
+        if (e) return e;
+        p->dst_on = 1; p->room = want;
+    }
+    while (!e && len) {
+        const struct xts_key *key;
+        uint64_t disk, run, unit;
+        e = map_at(v, &p->dst, at, &disk, &run);
+        if (!e && (disk == FS_HOLE || !run)) e = HFSP_E_CORRUPT;
+        if (e) break;
+        if (run > len) run = len;
+        if ((key = map_key(v, &p->dst, at, &unit)) != NULL) xts_encrypt(key, unit, b, (uint32_t)run);
+        e = ops->write(ctx, disk, b, (uint32_t)run);
+        at += run; b += run; len -= (uint32_t)run;
+    }
+    return e;
+}
+
+/* A la suite. Le premier bloc entame est dans head, ecrit a la fin. */
+static int press_add(struct fs_vol *v, struct fs_press *p, const uint8_t *b, uint32_t len)
+{
+    uint32_t bs = v->block_size, n;
+    int e = HFSP_OK;
+    if (p->at < p->head_len) {
+        n = p->head_len - (uint32_t)p->at;
+        if (n > len) n = len;
+        memcpy(p->head + p->at, b, n);
+        p->at += n; b += n; len -= n;
+    }
+    memcpy(p->tail + p->held, b, len);
+    p->at += len; p->held += len;
+    n = p->held / bs * bs;
+    if (n) {
+        uint32_t rest = p->held - n;
+        e = press_write(v, p, p->at - p->held, p->tail, n);
+        memmove(p->tail, p->tail + n, rest);
+        p->held = rest;
+    }
+    return e;
+}
+
+int fs_press_step(struct fs_vol *v, struct fs_press *p, uint32_t chunks, int *done)
+{
+    int e = HFSP_OK;
+    for (; !e && chunks && p->next < p->chunks; chunks--, p->next++) {
+        uint64_t off = (uint64_t)p->next * PACK_CHUNK;
+        uint32_t n = p->i.size - off < PACK_CHUNK ? (uint32_t)(p->i.size - off) : PACK_CHUNK, len;
+        uint8_t *slot;
+        e = map_read(v, &p->src, off, p->in, n);
+        if (e) return e;
+        len = deflate_chunk(p->in, n, p->out, n, p->work);
+        if (!len) { p->out[0] = 0xff; memcpy(p->out + 1, p->in, n); len = n + 1; }     /* tel quel */
+        if (p->chunks == 1 && PACK_HEAD + len <= p->inside_len) { p->inside = 1; p->inside_len = PACK_HEAD + len; memcpy(p->attr + 4 + PACK_HEAD, p->out, len); }
+        else {
+            slot = p->head + 0x108 + 8 * p->next;
+            put32(slot, (uint32_t)(p->at - 0x104)); put32(slot + 4, len);
+            e = press_add(v, p, p->out, len);
+        }
+        /* Ce qui vient d'etre fait se relit-il ? Avant de toucher au contenu d'origine. */
+        if (!e && p->out[0] == 0x78) {
+            uint8_t *b = p->tail + v->block_size;           /* libre : il y reste moins d'un bloc */
+            if (pack_chunk(4, p->out, len, b, n, p->check) || memcmp(b, p->in, n)) return HFSP_E_CORRUPT;
+        }
+        if (!e && p->next == 63 && p->at > 61ull * PACK_CHUNK) e = FS_NO_GAIN;       /* deja compresse, sans doute */
+    }
+    *done = !e && p->next == p->chunks;
+    return e;
+}
+
+static void big32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+/* La branche de ressources : en-tete, une ressource "cmpf", repertoire. */
+static int press_finish(struct fs_vol *v, struct fs_press *p)
+{
+    static const uint8_t map[PRESS_TAIL] = { [25] = 28, [27] = 50, [30] = 'c', 'm', 'p', 'f', [37] = 10, [39] = 1, [40] = 0xff, 0xff };
+    uint32_t bs = v->block_size, data = (uint32_t)(p->at - 0x100), n;
+    int e;
+    put32(p->head + 0x104, p->chunks);
+    big32(p->head, 0x100); big32(p->head + 4, (uint32_t)p->at); big32(p->head + 8, data); big32(p->head + 12, PRESS_TAIL);
+    big32(p->head + 0x100, data - 4);
+    e = press_add(v, p, map, PRESS_TAIL);
+    if (e) return e;
+    n = p->held;
+    if (n) { memset(p->tail + n, 0, bs - n); e = press_write(v, p, p->at - n, p->tail, bs); }
+    return e ? e : press_write(v, p, 0, p->head, p->head_len);
+}
+
+int fs_press_end(struct fs_vol *v, struct fs_press *p, struct fs_info *i)
+{
+    uint32_t vol = p->i.vol, len = PACK_HEAD;
+    struct fs_info t = p->i;
+    uint8_t *a = p->attr + 4;
+    int e = i ? p->next < p->chunks ? HFSP_E_INVAL : HFSP_OK : FS_NO_GAIN;
+    if (!e && !p->inside) e = press_finish(v, p);
+    if (!e) {
+        memcpy(a, "fpmc", 4); put32(a + 4, p->inside ? 3 : 4); put64(a + 8, t.size);
+        if (p->inside) len = p->inside_len;
+        if (v->type == FS_APFS) {
+            struct apfs_info o;
+            e = apfs_packed(&v->u.a, vol_of(v, &t), t.id, t.size, p->attr, len, p->inside ? 0 : p->at, &o);
+            if (!e) from_apfs(v, vol, &o, i);
+        } else {
+            struct hfsp_info o;
+            e = hfsp_packed(&v->u.h, (uint32_t)t.parent, (uint32_t)t.id, t.size, a, len, p->inside ? 0 : p->at, &o);
+            if (!e) from_hfsp(v, &o, i);
+        }
+        refresh(v);
+        if (!e) { i->size = t.size; (void)set_link(v, i); }
+    }
+    if (e && p->room) (void)part_drop(v, &t);
+    press_free(v, p);
+    return e;
+}
+
+/* ---- dossiers dont les nouveaux fichiers sont a compresser ------------------- */
+
+static const char mark_name[] = "apfshfs.compress";
+
+int fs_marked(struct fs_vol *v, const struct fs_info *i)
+{
+    const uint8_t *d;
+    uint8_t b[16];
+    uint64_t size, stream;
+    uint32_t len;
+    if (i->kind != HFSP_DIR || (v->type == FS_APFS && !i->vol)) return 0;
+    return !(v->type == FS_APFS ? apfs_xattr(&v->u.a, vol_of(v, i), i->id, mark_name, &d, &size, &stream)
+                                : hfsp_xattr(&v->u.h, (uint32_t)i->id, mark_name, b, sizeof(b), &len));
+}
+
+int fs_mark(struct fs_vol *v, const struct fs_info *i, int on)
+{
+    int e = can_write(v, i);
+    if (e) return e;
+    if (i->kind != HFSP_DIR) return HFSP_E_INVAL;
+    if (!on == !fs_marked(v, i)) return HFSP_OK;
+    e = v->type == FS_APFS ? apfs_mark(&v->u.a, vol_of(v, i), i->id, mark_name, on)
+                           : hfsp_mark(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id, mark_name, on);
+    refresh(v);
+    return e;
+}
+
+int fs_can_press(const struct fs_vol *v)
+{ return v->writable && !v->shut && !v->broken && (v->type == FS_APFS || hfsp_attr_max(&v->u.h, "com.apple.decmpfs") >= 512); }
+
 int fs_own(struct fs_vol *v, struct fs_info *i, uint64_t from, uint64_t to)
 {
     struct apfs_info a;
@@ -1340,7 +1595,7 @@ static int swap(struct fs_vol *v, const struct fs_info *in, const uint16_t *name
         if (!e) from_hfsp(v, &i, out);
     }
     refresh(v);
-    if (!e) set_link(v, out);
+    if (!e) (void)set_link(v, out);
     return e;
 }
 

@@ -1265,7 +1265,7 @@ static int link_text(struct hfsp_vol *v, struct loc *l, uint32_t cnid, const uin
     return e;
 }
 
-struct resize { uint32_t parent, cnid; uint64_t size; int mode; int rsrc, more; struct hfsp_info *out; };
+struct resize { uint32_t parent, cnid; uint64_t size; int mode; int rsrc, more; struct hfsp_info *out; struct hfsp_fork *fork; };
 enum { RS_SIZE, RS_USED, RS_RESERVE, RS_EMPTY };
 
 static int info_out(struct hfsp_vol *v, uint32_t parent, const struct loc *l, struct hfsp_info *out)
@@ -1292,6 +1292,7 @@ static int do_resize(struct hfsp_vol *v, void *arg)
     if (v->plain && a->size > 0x7fffffffu) return HFSP_E_NOSPACE;
     if (need > 0xffffffffu) return HFSP_E_NOSPACE;
     fork_get(v, &l, a->rsrc, &f);
+    if (a->fork) *a->fork = f;
     if (a->mode == RS_RESERVE) {
         if (need <= f.blocks) return info_out(v, a->parent, &l, a->out);
         if (v->plain && need * v->block_size > 0x7fffffffu) return HFSP_E_NOSPACE;
@@ -1300,9 +1301,12 @@ static int do_resize(struct hfsp_vol *v, void *arg)
         if (need > f.blocks) return HFSP_E_INVAL;
         if (a->mode == RS_SIZE || a->mode == RS_EMPTY)
             e = fork_cut(v, a->cnid, a->rsrc ? 0xff : 0, &f, (uint32_t)need, ~0u, &a->more);
-        f.size = a->more ? (uint64_t)f.blocks * v->block_size : a->size;
+        /* En plusieurs etapes : jamais plus long qu'avant (place reservee, contenu pas encore valable). */
+        if (!a->more) f.size = a->size;
+        else if (f.size > (uint64_t)f.blocks * v->block_size) f.size = (uint64_t)f.blocks * v->block_size;
     }
     if (e) return e;
+    if (a->fork) *a->fork = f;
     fork_put(v, &l, a->rsrc, &f);
     if (a->mode != RS_RESERVE && !v->w->unpack) {
         if (v->plain) wb32(l.d + 48, now(v));
@@ -1317,9 +1321,124 @@ static int resize(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t s
 {
     struct resize a;
     int e;
-    a.parent = parent; a.cnid = cnid; a.size = size; a.mode = mode; a.rsrc = rsrc; a.out = out;
+    a.parent = parent; a.cnid = cnid; a.size = size; a.mode = mode; a.rsrc = rsrc; a.out = out; a.fork = NULL;
     do { e = run(v, do_resize, &a); } while (!e && a.more);
     return e;
+}
+
+/* Attribut range dans l'arbre ; remplace celui de ce nom. rec : tampon de la taille d'un noeud. */
+static __attribute__((noinline)) int attr_put(struct hfsp_vol *v, uint32_t cnid, const char *name, const uint8_t *data, uint32_t len, uint8_t *rec)
+{
+    struct attr_key w;
+    uint32_t i, n;
+    int left, e = attrs_delete(v, cnid, name, &left);
+    if (e) return e;
+    w.id = cnid; w.start = 0; w.len = (uint32_t)strlen(name);
+    n = 14 + 2 * w.len;
+    if (n + 17 + len > v->w->attr.node_size / 2) return HFSP_E_INVAL;
+    memset(rec, 0, n + 17 + len);
+    wb16(rec, n - 2); wb32(rec + 4, cnid); wb16(rec + 12, w.len);
+    for (i = 0; i < w.len; i++) { w.name[2 * i] = 0; w.name[2 * i + 1] = rec[15 + 2 * i] = (uint8_t)name[i]; }
+    wb32(rec + n, 0x10); wb32(rec + n + 12, len);
+    memcpy(rec + n + 16, data, len);
+    return bt_insert(v, &v->w->attr, &w, hi_cmp_attr, rec, (n + 16 + len + 1) & ~1u);
+}
+
+uint32_t hfsp_attr_max(const struct hfsp_vol *v, const char *name)
+{
+    uint32_t n = 14 + 2 * (uint32_t)strlen(name) + 17, max;
+    if (v->plain || !v->w || !v->w->rw || !v->w->st.attr.blocks || v->w->attr.node_size < 512) return 0;
+    max = v->w->attr.node_size / 2;
+    if (max > sizeof(v->w->ents)) max = sizeof(v->w->ents);
+    return max - n - 8;
+}
+
+struct packed { uint32_t parent, cnid, len; uint64_t size, packed; const uint8_t *attr; const char *name; uint8_t *rec; struct hfsp_info *out; };
+
+/* L'inverse de do_unpacked. */
+static int do_packed(struct hfsp_vol *v, void *arg)
+{
+    struct packed *a = arg;
+    struct loc l;
+    struct hfsp_fork f;
+    int more = 0, e = loc_cnid_find(v, a->parent, a->cnid, &l);
+    if (e) return e;
+    if (v->plain || loc_isdir(v, &l) || (l.d[41] & 0x20) || hi_is_journal(v, a->cnid)) return HFSP_E_INVAL;
+    fork_get(v, &l, 0, &f);
+    if (f.size != a->size) return HFSP_E_INVAL;
+    e = fork_cut(v, a->cnid, 0, &f, 0, ~0u, &more);
+    if (!e && more) e = HFSP_E_UNSUPPORTED;                     /* trop morcele pour une operation */
+    if (e) return e;
+    f.size = 0;
+    fork_put(v, &l, 0, &f);
+    fork_get(v, &l, 1, &f);
+    if (f.size || a->packed > (uint64_t)f.blocks * v->block_size) return HFSP_E_INVAL;
+    e = fork_cut(v, a->cnid, 0xff, &f, (uint32_t)((a->packed + v->block_size - 1) / v->block_size), ~0u, &more);
+    if (!e && more) e = HFSP_E_UNSUPPORTED;
+    if (e) return e;
+    f.size = a->packed;
+    fork_put(v, &l, 1, &f);
+    e = attr_put(v, a->cnid, a->name, a->attr, a->len, a->rec);
+    if (e) return e;
+    l.d[41] |= 0x20;
+    wb16(l.d + 2, be16(l.d + 2) | 4u);
+    wb32(l.d + 20, now(v));
+    e = loc_put(v, &l);
+    return e ? e : info_out(v, a->parent, &l, a->out);
+}
+
+static int do_mark(struct hfsp_vol *v, void *arg)
+{
+    struct packed *a = arg;
+    struct loc l;
+    int left = 0, e = loc_cnid_find(v, a->parent, a->cnid, &l);
+    if (e) return e;
+    e = a->len ? attr_put(v, a->cnid, a->name, a->attr, a->len, a->rec) : attrs_delete(v, a->cnid, a->name, &left);
+    if (e) return e;
+    wb16(l.d + 2, a->len || left ? be16(l.d + 2) | 4u : be16(l.d + 2) & ~4u);
+    return loc_put(v, &l);
+}
+
+static int with_rec(struct hfsp_vol *v, struct packed *a, op_fn fn)
+{
+    int e;
+    if (!hfsp_attr_max(v, a->name)) return HFSP_E_UNSUPPORTED;
+    a->rec = v->ops->alloc(v->ctx, v->w->attr.node_size);
+    if (!a->rec) return HFSP_E_NOMEM;
+    e = run(v, fn, a);
+    v->ops->free(v->ctx, a->rec);
+    return e;
+}
+
+int hfsp_part(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t bytes, struct hfsp_fork *fork)
+{
+    struct resize a;
+    a.parent = parent; a.cnid = cnid; a.size = bytes; a.mode = RS_RESERVE; a.rsrc = 1; a.out = NULL; a.fork = fork;
+    return run(v, do_resize, &a);
+}
+
+int hfsp_part_drop(struct hfsp_vol *v, uint32_t parent, uint32_t cnid)
+{
+    int e;
+    v->w->unpack = 1;           /* sans changer les dates */
+    e = resize(v, parent, cnid, 0, RS_SIZE, 1, NULL);
+    v->w->unpack = 0;
+    return e;
+}
+
+int hfsp_packed(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t size, const uint8_t *attr, uint32_t len, uint64_t packed,
+                struct hfsp_info *out)
+{
+    struct packed a;
+    a.parent = parent; a.cnid = cnid; a.size = size; a.attr = attr; a.len = len; a.packed = packed; a.out = out; a.name = "com.apple.decmpfs";
+    return with_rec(v, &a, do_packed);
+}
+
+int hfsp_mark(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, const char *name, int on)
+{
+    struct packed a;
+    a.parent = parent; a.cnid = cnid; a.name = name; a.attr = (const uint8_t *)"1"; a.len = on != 0;
+    return with_rec(v, &a, do_mark);
 }
 
 /* Le contenu decompresse est dans les blocs du fichier : il devient un fichier ordinaire. */
@@ -1358,7 +1477,7 @@ int hfsp_unpacked(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t s
 {
     struct resize a;
     int e;
-    a.parent = parent; a.cnid = cnid; a.size = size; a.mode = RS_SIZE; a.rsrc = rsrc; a.out = out;
+    a.parent = parent; a.cnid = cnid; a.size = size; a.mode = RS_SIZE; a.rsrc = rsrc; a.out = out; a.fork = NULL;
     e = run(v, do_unpacked, &a);
     if (e) (void)resize(v, parent, cnid, 0, RS_SIZE, 0, NULL);          /* toujours compresse : rendre ses blocs */
     else if (a.more) (void)resize(v, parent, cnid, 0, RS_EMPTY, 1, NULL);  /* le contenu est deja en place */

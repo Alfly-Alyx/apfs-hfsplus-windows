@@ -68,10 +68,12 @@ static uint32_t rnd(uint32_t n) { rs = rs * 6364136223846793005ull + 14426950408
 /* ---- modele : tableau d'objets ---- */
 struct obj { int used, dir, parent; uint64_t cnid; uint16_t name[64]; int len; uint32_t seed; uint64_t size; };
 #define MAXO 6000
-static struct obj m[MAXO]; static int nobj, plain;
+static struct obj m[MAXO]; static int nobj, plain, presser;      /* PRESSER=1 : compresse et decompresse aussi des fichiers */
+static long npress, nunpress, nogain, npfull, ndropped, nmarks;
 static struct fs_vol vol;
 
-static uint8_t pat(uint32_t seed, uint64_t i) { return (uint8_t)((seed * 2654435761u + (uint32_t)(i / 7) * 40503u) >> 11 ^ i); }
+static uint8_t pat(uint32_t seed, uint64_t i) { return (uint8_t)(presser && (seed & 3) ? 'a' + ((seed >> 3 ^ (uint32_t)(i / 13)) * 2654435761u >> 27 & 11) + i % 3 :
+                                                                  presser ? (uint32_t)((i * 0x9E3779B97F4A7C15ull + seed) * 0xD6E8FEB86659FD93ull >> 56) : ((seed * 2654435761u + (uint32_t)(i / 7) * 40503u) >> 11 ^ i)); }
 static uint16_t up(uint16_t c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
 static int same(const uint16_t *a, int al_, const uint16_t *b, int bl)
 { int i; if (al_ != bl) return 0; for (i = 0; i < al_; i++) if (vol.case_sensitive ? a[i] != b[i] : up(a[i]) != up(b[i])) return 0; return 1; }
@@ -150,7 +152,8 @@ static int gather(void)
 {
     struct hfsp_gather g; struct fs_info inf; int i = pick(0), e, k;
     if (!i) return 0;
-    memset(&g, 0, sizeof(g)); if ((e = get(i, &inf))) DIE("introuvable %d", e);
+    memset(&g, 0, sizeof(g)); if ((e = get(i, &inf)) == HFSP_E_NOMEM) return e; else if (e) DIE("introuvable %d", e);
+    if (inf.compressed) return 0;
     if (rnd(2)) g.target = rnd((uint32_t)(size / vol.block_size));
     for (k = 0; !g.done && rnd(12); k++) {
         e = fs_gather(&vol, &inf, &g);
@@ -211,9 +214,40 @@ static void reunite(void)
     }
 }
 
+static int press(void)
+{
+    struct fs_info inf; struct fs_press *p; int e, done = 0, i = pick(rnd(8) ? 0 : 1);
+    if (!i) return 0;
+    if ((e = get(i, &inf)) == HFSP_E_NOMEM) return e; else if (e) DIE("compresser : introuvable %d", e);
+    if (m[i].dir) {
+        int on = (int)rnd(2);
+        if ((e = fs_mark(&vol, &inf, on))) return e;
+        if (fs_marked(&vol, &inf) != on) DIE("marque de dossier"); nmarks++; return 0;
+    }
+    if (inf.compressed) { e = fs_unpack(&vol, &inf); if (!e && inf.compressed) DIE("encore compresse"); nunpress += !e; if (e == HFSP_E_NOSPACE) npfull++; return e; }
+    e = fs_press_begin(&vol, &inf, &p);
+    if (e == FS_NO_GAIN) { nogain++; return 0; }
+    if (e) return e;
+    while (!e && !done) {
+        e = fs_press_step(&vol, p, 1 + rnd(3), &done);
+        if (!e && !rnd(6)) e = fs_sync(&vol);
+        if (!e && !rnd(15)) { if (fs_press_end(&vol, p, NULL) != FS_NO_GAIN) DIE("abandon"); ndropped++; return 0; }
+    }
+    if (e) (void)fs_press_end(&vol, p, NULL); else e = fs_press_end(&vol, p, &inf);
+    if (e == FS_NO_GAIN) { nogain++; return 0; }
+    if (e == HFSP_E_NOSPACE) npfull++;
+    if (e) return e;
+    if (!inf.compressed || inf.size != m[i].size || inf.alloc >= ((m[i].size + vol.block_size - 1) / vol.block_size) * vol.block_size) DIE("compression sans effet : %llu, %llu", (unsigned long long)inf.size, (unsigned long long)inf.alloc);
+    npress++;
+    return 0;
+}
+/* Comme le driver : un fichier compresse redevient ordinaire avant d'etre change. */
+static int plain_first(struct fs_info *i) { return i->compressed ? fs_unpack(&vol, i) : 0; }
+
 static int op(void)
 {
     uint32_t w = rnd(100); int e = 0, d, i, l, t; uint16_t n[64]; struct fs_info inf;
+    if (presser && !rnd(3)) return press();
     static int on = -1; if (on < 0) on = getenv("GATHER") != NULL;
     if (on && !rnd(4)) return gather();
     if (w < 40 && nobj < MAXO) {
@@ -228,7 +262,8 @@ static int op(void)
         if (inf.kind != (w < 8 ? HFSP_DIR : HFSP_FILE)) DIE("genre");
     } else if (w < 60) {                        /* agrandir et ecrire */
         i = pick(0); if (!i) return 0;
-        if ((e = get(i, &inf))) DIE("introuvable %d", e);
+        if ((e = get(i, &inf)) == HFSP_E_NOMEM) return e; else if (e) DIE("introuvable %d", e);
+        if ((e = plain_first(&inf))) return e;
         { uint64_t ns = m[i].size + 1 + rnd(rnd(5) ? 9000 : 300000);
           e = fs_reserve(&vol, &inf, ns); if (e) return e;
           if (inf.split && (e = fs_own(&vol, &inf, m[i].size & ~511ull, inf.alloc))) return e;
@@ -239,6 +274,8 @@ static int op(void)
     } else if (w < 66) {                        /* raccourcir */
         i = pick(0); if (!i || !m[i].size) return 0;
         { uint64_t ns = rnd(3) ? rnd((uint32_t)m[i].size) : 0;
+          if ((e = get(i, &inf)) == HFSP_E_NOMEM) return e; else if (e) DIE("introuvable %d", e);
+          if ((e = plain_first(&inf))) return e;
           inf = at_(m[i].cnid, m[i].parent); e = fs_set_size(&vol, &inf, ns, 0); if (e) return e;
           m[i].size = ns; }
     } else if (w < 84) {                        /* supprimer */
@@ -300,6 +337,17 @@ static int compare(struct fs_vol *v, const struct obj *o, int n, int say)
         if (!o[i].dir) {
             struct fs_map map; uint64_t off = 0;
             if (inf.size != o[i].size) { partial++; if (say) fprintf(stderr, "taille %d : %llu au lieu de %llu\n", i, (unsigned long long)inf.size, (unsigned long long)o[i].size); }
+            if (inf.compressed) {
+                struct fs_pack *q; uint32_t k, c;
+                if ((e = fs_pack_open(v, &inf, &q))) { bad++; if (say) fprintf(stderr, "compresse %d : %d\n", i, e); continue; }
+                for (; off < inf.size; off += c) {
+                    c = inf.size - off < 65536 ? (uint32_t)(inf.size - off) : 65536;
+                    if ((e = fs_pack_read(v, q, off, b, c))) { bad++; if (say) fprintf(stderr, "compresse %d a %llu : %d\n", i, (unsigned long long)off, e); break; }
+                    for (k = 0; k < c && b[k] == pat(o[i].seed, off + k); k++) {}
+                    if (k < c) { bad++; if (say) fprintf(stderr, "contenu compresse %d a %llu\n", i, (unsigned long long)off + k); break; }
+                }
+                fs_pack_close(v, q); continue;
+            }
             if ((e = fs_map_file(v, &inf, &map))) { bad++; continue; }
             while (off < inf.size) {
                 uint64_t d, run; uint32_t k, c;
@@ -350,7 +398,7 @@ int main(int c, char **v)
     rs = strtoull(v[2], NULL, 10) * 77777 + 5; ops_n = atol(v[3]); cuts = atol(v[4]); if (c > 5) close_ = atoi(v[5]);
     if (getenv("SECTEUR")) sec = (uint32_t)atoi(getenv("SECTEUR"));
     if (getenv("VOLUME")) numero = (uint32_t)atoi(getenv("VOLUME"));
-    zones_lire();
+    zones_lire(); presser = getenv("PRESSER") != NULL;
     if ((e = mount_())) DIE("montage %d", e);
     if ((e = fs_rw_begin(&vol, sec, 134435288000000000ull, 3600))) DIE("ouverture en ecriture %d", e);
     if (nzone) tenir();
@@ -403,6 +451,7 @@ int main(int c, char **v)
     }
     if (oom) printf("%d operations annulees faute de memoire\n", oom);
     if ((e = compare(&vol, m, nobj, 1))) DIE("%d ecarts en fin", e);
+    if (presser) printf("%ld compressions, %ld decompressions, %ld sans gain, %ld abandonnees, %ld faute de place, %ld marques\n", npress, nunpress, nogain, ndropped, npfull, nmarks);
     if (ngather) printf("%ld rassemblements, %ld utiles, %ld faute de place\n", ngather, nmoved, nfull);
     if (getenv("TRIM")) {
         uint64_t all, was = ntrim;
