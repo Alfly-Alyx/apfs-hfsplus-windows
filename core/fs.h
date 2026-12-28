@@ -134,6 +134,17 @@ const uint8_t *fs_uuid(const struct fs_vol *v, uint32_t vol);           /* 16 oc
 /* Cle d'un volume deverrouille, pour fs_set_key. HFSP_E_NOTFOUND : verrouille, ou en clair. */
 int  fs_get_key(const struct fs_vol *v, uint32_t vol, uint8_t key[32]);
 
+/* Chiffre un volume APFS qui a deja un contenu, pendant qu'il sert : voir apfs_convert_step et apfs_newkey.h. Demande fs_rw_begin.
+ * stream : flux dont les donnees peuvent changer de place a cet appel, puis au suivant (fs_info.stream, fs_pack_stream) ; 0 au depart. */
+struct apfs_seed;
+int  fs_convert_start(struct fs_vol *v, uint32_t vol, const uint8_t *pass, uint32_t len, const struct apfs_seed *seed);
+int  fs_convert_step(struct fs_vol *v, uint32_t vol, uint64_t *stream, int *done);
+/* Volume du conteneur en cours de chiffrement et deverrouille ; 0 : aucun. */
+uint32_t fs_converting(const struct fs_vol *v);
+void fs_convert_progress(const struct fs_vol *v, uint32_t vol, int *phase, uint64_t *done, uint64_t *total);
+/* Flux dont un fichier compresse ouvert lit les morceaux ; 0 : aucun. */
+uint64_t fs_pack_stream(const struct fs_pack *p);
+
 /* ---- ecriture : memes regles que dans hfsp.h --------------------------- */
 /* gmt : heure Windows ; tz : secondes a lui ajouter pour l'heure locale. */
 int  fs_rw_begin(struct fs_vol *v, uint32_t sector, uint64_t gmt, int32_t tz);

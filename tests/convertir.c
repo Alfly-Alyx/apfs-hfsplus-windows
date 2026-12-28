@@ -24,7 +24,7 @@ int main(int n, char **a)
     if (!e && c.fs[0].err == HFSP_E_LOCKED) e = apfs_unlock(&c, &c.fs[0], (uint8_t *)a[2], (uint32_t)strlen(a[2]));
     if (!e) e = apfs_rw_begin(&c, 512, 1700000000000000000ll);
     if (!e && !c.fs[0].key) e = apfs_convert_start(&c, &c.fs[0], (uint8_t *)a[2], (uint32_t)strlen(a[2]), &s);
-    while (!e && !done && left != did) { e = apfs_convert_step(&c, &c.fs[0], &done); did++; }
+    while (!e && !done && left != did) { e = apfs_convert_step(&c, &c.fs[0], NULL, &done); did++; }
     if (!e) e = apfs_rw_end(&c);
     apfs_unmount(&c);
     if (fclose(f) && !e) e = HFSP_E_IO;

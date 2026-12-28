@@ -268,6 +268,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry)
     }
     if (!NT_SUCCESS(HfspStartSync())) Global.ReadOnly = TRUE;       /* sans validation periodique, ne rien ecrire */
     (VOID)HfspStartPress();     /* sans lui, un gros fichier modifie reste ordinaire */
+    (VOID)HfspStartConvert();
     Driver->FastIoDispatch = &Global.FastIo;
     Driver->DriverUnload = NULL;    /* un systeme de fichiers enregistre reste charge */
     Global.FsDevice->Flags &= ~DO_DEVICE_INITIALIZING;

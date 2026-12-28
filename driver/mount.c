@@ -505,6 +505,8 @@ static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Code == FSCTL_HFSP_KEYS) return GiveKeys(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_STATE) return GiveState(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_LOCK) return CloseAgain(Vcb, Sp);
+    if (Code == FSCTL_HFSP_ENCRYPT) return HfspEncrypt(Vcb, Irp, Sp);
+    if (Code == FSCTL_HFSP_ENCRYPTING) return HfspEncrypting(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_DISK) {
         if (Sp->Parameters.FileSystemControl.OutputBufferLength < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
         *(PULONG)Irp->AssociatedIrp.SystemBuffer = (Vcb->Trim ? HFSP_SSD : 0) | (Vcb->Seeks ? HFSP_HDD : 0);

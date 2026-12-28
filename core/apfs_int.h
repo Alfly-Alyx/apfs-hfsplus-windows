@@ -183,8 +183,8 @@ struct apfs_w {
 int  ap_begin(struct apfs_ct *c);
 int  ap_end(struct apfs_ct *c, int e);              /* e non nul : tout est annule */
 int  ap_commit(struct apfs_ct *c);
-/* Efface les blocs libres du morceau *chunk de l'espace. *chunk : le suivant ; ~0 : fini. */
-int  ap_wipe_free(struct apfs_ct *c, uint32_t *chunk);
+/* Efface les blocs libres d'un morceau de l'espace, a partir de *at. *at : la suite ; ~0 : fini. */
+int  ap_wipe_free(struct apfs_ct *c, uint64_t *at);
 void ap_close(struct apfs_ct *c);
 /* Fait repasser l'appel apres une validation quand la place rendue n'est pas encore reutilisable. */
 #define AP_RUN(c, e, call) do { int ap_try; \

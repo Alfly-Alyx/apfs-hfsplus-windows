@@ -826,23 +826,29 @@ static void zero(struct apfs_ct *c, uint64_t start, uint64_t len)
     c->ops->free(c->ctx, b);
 }
 
-int ap_wipe_free(struct apfs_ct *c, uint32_t *chunk)
+int ap_wipe_free(struct apfs_ct *c, uint64_t *at)
 {
     struct apfs_w *w = c->w;
-    uint32_t j, from = 0;
+    uint32_t j, from, end;
     struct ap_chunk *k;
-    int e = ap_commit(c);
+    uint64_t base;
+    int had, e = ap_commit(c);
     if (e) return e;
-    if (*chunk >= w->nchunks) { *chunk = ~0u; return HFSP_OK; }
-    k = &w->chunk[*chunk];
-    e = k->free ? ap_chunk_load(c, k) : HFSP_OK;
-    for (j = 0; !e && k->free && j <= k->count; j++) {
-        if (j < k->count && !bit(k, j)) continue;
-        if (j > from) zero(c, (uint64_t)*chunk * w->bpc + from, j - from);
+    if (*at >= c->blocks) { *at = ~0ull; return HFSP_OK; }
+    k = &w->chunk[*at / w->bpc]; base = *at - *at % w->bpc; from = j = (uint32_t)(*at - base);
+    if (!k->free) { *at = base + w->bpc; return HFSP_OK; }
+    end = k->count - j > 2048 ? j + 2048 : k->count;
+    had = k->bits != NULL;
+    e = ap_chunk_load(c, k);
+    if (e) return e;
+    for (; j <= end; j++) {
+        if (j < end && !bit(k, j)) continue;
+        if (j > from) zero(c, base + from, j - from);
         from = j + 1;
     }
-    ++*chunk;
-    return e;
+    if (!had && k->bits) { put(c, k->bits); k->bits = NULL; }
+    *at = end < k->count ? base + end : base + w->bpc;
+    return HFSP_OK;
 }
 
 int apfs_trim(struct apfs_ct *c, uint64_t *bytes)

@@ -48,6 +48,8 @@ typedef struct _HFSP_VCB {
     BOOLEAN BitLocker;              /* sous BitLocker, sans fichier qui tienne ses zones : rien a ecrire, rien a annoncer */
     ULONG ZoneCount;                /* zones de BitLocker, ou jamais rien n'est ecrit */
     struct fs_zone Zones[BITLOCKER_ZONES];
+    NTSTATUS Converting;            /* resultat du dernier pas de chiffrement */
+    LONGLONG NextStep;              /* pas avant cette heure, apres une erreur */
     BOOLEAN Closing;                /* derniere vidange faite ou en cours : plus d'ecriture directe dans le cache ; Vcb.Lock exclusif */
     BOOLEAN WriteProtected;
     BOOLEAN Trim;                   /* le disque connait TRIM, et Windows l'autorise */
@@ -174,6 +176,11 @@ VOID HfspScan(VOID);
 BOOLEAN HfspTryDelete(PHFSP_VCB Vcb);
 NTSTATUS HfspPnp(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp, HFSP_CTX *Ctx);
 
+/* convert.c */
+NTSTATUS HfspEncrypt(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp);
+NTSTATUS HfspEncrypting(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp);
+NTSTATUS HfspStartConvert(VOID);
+
 /* letter.c */
 VOID HfspWatchVolumes(PDRIVER_OBJECT Driver);
 
@@ -209,6 +216,7 @@ BOOLEAN HfspWantsPress(PHFSP_FCB Fcb, BOOLEAN Used);
 VOID HfspPressClosed(PHFSP_FCB Fcb);
 VOID HfspDropPress(PHFSP_FCB Fcb);
 NTSTATUS HfspStartPress(VOID);
+NTSTATUS HfspRemap(PHFSP_FCB Fcb);
 NTSTATUS HfspGather(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp);
 NTSTATUS HfspOwn(PHFSP_FCB Fcb, ULONGLONG From, ULONGLONG To);
 NTSTATUS HfspSetAllocation(PHFSP_FCB Fcb, PFILE_OBJECT Fo, LONGLONG Size);

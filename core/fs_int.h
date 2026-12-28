@@ -11,6 +11,7 @@ struct fs_pack {
     uint64_t size, packed;
     uint8_t *inside, *table, *out;              /* contenu de l'attribut ; position et longueur de chaque morceau */
     struct fs_map map;
+    uint64_t stream;                            /* APFS : flux de la branche de ressources */
     uint8_t mapped, loose;                      /* loose : un morceau perdu (longueur 0) se lit comme des zeros */
 };
 

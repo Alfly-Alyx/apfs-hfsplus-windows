@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Facade commune aux moteurs HFS, HFS+ et APFS. */
 #include "fs.h"
+#include "apfs_newkey.h"
 #include "apfs_int.h"
 #include "hfsp_int.h"
 #include "alias.h"
@@ -561,6 +562,8 @@ int fs_map_read(struct fs_vol *v, const struct fs_map *m, uint64_t off, uint8_t 
 
 /* ---- fichiers compresses -------------------------------------------------- */
 
+uint64_t fs_pack_stream(const struct fs_pack *p) { return p->mapped ? p->stream : 0; }
+
 /* Attribut com.apple.decmpfs. buf nul : l'en-tete seulement. */
 int fs_pack_attr(struct fs_vol *v, const struct fs_info *i, uint8_t *buf, uint32_t max, uint32_t *len)
 {
@@ -677,6 +680,7 @@ int fs_pack_open(struct fs_vol *v, const struct fs_info *i, struct fs_pack **out
     struct fs_pack *p = ops->alloc(ctx, sizeof(*p));
     const uint8_t *data;
     uint8_t *t;
+    uint64_t rsize;
     int e, inside = 0;
     if (!p) return HFSP_E_NOMEM;
     memset(p, 0, sizeof(*p));
@@ -702,6 +706,7 @@ int fs_pack_open(struct fs_vol *v, const struct fs_info *i, struct fs_pack **out
         if (p->chunks) {
             e = fs_rsrc_map(v, i, &p->map, &p->packed, &data);
             if (!e) { p->mapped = 1; e = pack_table(v, p); }
+            if (!e && v->type == FS_APFS) e = apfs_xattr(&v->u.a, vol_of(v, i), i->id, "com.apple.ResourceFork", &data, &rsize, &p->stream);
             else if (e == HFSP_E_NOTFOUND) e = HFSP_E_CORRUPT;
             if (e) goto fail;
         }
@@ -1078,6 +1083,37 @@ int fs_unlock(struct fs_vol *v, uint32_t vol, const uint8_t *pass, uint32_t len)
 }
 
 /* ---- ecriture --------------------------------------------------------- */
+
+static void refresh(struct fs_vol *v);
+int fs_convert_start(struct fs_vol *v, uint32_t vol, const uint8_t *pass, uint32_t len, const struct apfs_seed *seed)
+{
+    int e;
+    if (v->type != FS_APFS || !vol || vol > fs_volumes(v)) return HFSP_E_INVAL;
+    if (!v->writable) return HFSP_E_READONLY;
+    e = apfs_convert_start(&v->u.a, &v->u.a.fs[vol - 1], pass, len, seed);
+    refresh(v);
+    return e;
+}
+
+int fs_convert_step(struct fs_vol *v, uint32_t vol, uint64_t *stream, int *done)
+{
+    int e;
+    if (v->type != FS_APFS || !vol || vol > fs_volumes(v)) return HFSP_E_INVAL;
+    if (!v->writable) return HFSP_E_READONLY;
+    e = apfs_convert_step(&v->u.a, &v->u.a.fs[vol - 1], stream, done);
+    refresh(v);
+    return e;
+}
+
+uint32_t fs_converting(const struct fs_vol *v)
+{
+    uint32_t i;
+    for (i = 0; v->type == FS_APFS && i < v->u.a.nfs; i++) if (v->u.a.fs[i].mixed && v->u.a.fs[i].key && !v->u.a.fs[i].err) return i + 1;
+    return 0;
+}
+
+void fs_convert_progress(const struct fs_vol *v, uint32_t vol, int *phase, uint64_t *done, uint64_t *total)
+{ apfs_convert_progress(&v->u.a, &v->u.a.fs[vol - 1], phase, done, total); }
 
 static void refresh(struct fs_vol *v)
 {

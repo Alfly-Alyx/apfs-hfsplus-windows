@@ -35,7 +35,7 @@ VOID HfspSetDirty(PHFSP_FCB Fcb)
 }
 
 /* Relit les plages apres un changement de blocs. Main tenu exclusif. */
-static NTSTATUS Remap(PHFSP_FCB Fcb)
+NTSTATUS HfspRemap(PHFSP_FCB Fcb)
 {
     struct fs_map New, Old;
     int e;
@@ -59,7 +59,7 @@ static NTSTATUS Remap(PHFSP_FCB Fcb)
 VOID HfspFreshMap(PHFSP_FCB Fcb)
 {
     if (!Fcb->MapStale || !ExAcquireResourceExclusiveLite(&Fcb->Paging, FALSE)) return;
-    if (Fcb->MapStale) (VOID)Remap(Fcb);
+    if (Fcb->MapStale) (VOID)HfspRemap(Fcb);
     ExReleaseResourceLite(&Fcb->Paging);
 }
 
@@ -69,7 +69,7 @@ static NTSTATUS Grow(PHFSP_FCB Fcb, ULONGLONG Need)
     PHFSP_VCB Vcb = Fcb->Vcb;
     ULONGLONG More;
     int e;
-    if (Need <= Fcb->Info.alloc) return Fcb->MapStale ? Remap(Fcb) : STATUS_SUCCESS;
+    if (Need <= Fcb->Info.alloc) return Fcb->MapStale ? HfspRemap(Fcb) : STATUS_SUCCESS;
     HfspChanged(Fcb);
     /* Aucune avance a la premiere ecriture : beaucoup de petits fichiers laisseraient autant de trous derriere eux. */
     More = Fcb->Info.alloc ? min(max(Need / 8, 0x10000ull), 0x1000000ull) : 0;
@@ -79,7 +79,7 @@ static NTSTATUS Grow(PHFSP_FCB Fcb, ULONGLONG Need)
     HfspMetaLeave(Vcb);
     if (e) return HfspStatus(e);
     HfspSetDirty(Fcb);
-    return Remap(Fcb);
+    return HfspRemap(Fcb);
 }
 
 /* Avant d'ecrire dans [From, To[ : remplace les trous et les blocs partages d'APFS (fichier a trous,
@@ -102,7 +102,7 @@ NTSTATUS HfspOwn(PHFSP_FCB Fcb, ULONGLONG From, ULONGLONG To)
     HfspMetaEnter(Vcb);
     e = fs_own(&Vcb->V, &Fcb->Info, From, To);
     HfspMetaLeave(Vcb);
-    Status = Remap(Fcb);                /* meme apres un echec : une partie a pu changer de place */
+    Status = HfspRemap(Fcb);                /* meme apres un echec : une partie a pu changer de place */
     ExReleaseResourceLite(&Fcb->Paging);
     if (e) return HfspStatus(e);
     HfspSetDirty(Fcb);
@@ -167,7 +167,7 @@ NTSTATUS HfspGather(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
         e = fs_gather(&Vcb->V, &Fcb->Info, &g);
         HfspMetaLeave(Vcb);
         Status = HfspStatus(e);
-        Again = Remap(Fcb);
+        Again = HfspRemap(Fcb);
         if (NT_SUCCESS(Status)) Status = Again;
         ExReleaseResourceLite(&Fcb->Paging);
     }
@@ -339,7 +339,7 @@ NTSTATUS HfspResize(PHFSP_FCB Fcb, PFILE_OBJECT Fo, LONGLONG Size)
             HfspMetaLeave(Vcb);
             Fcb->OwnTo = min(Fcb->OwnTo, Fcb->Info.alloc);
             Fcb->OwnFrom = min(Fcb->OwnFrom, Fcb->OwnTo);
-            Status = e ? HfspStatus(e) : Remap(Fcb);
+            Status = e ? HfspStatus(e) : HfspRemap(Fcb);
         }
     }
     HfspSetDirty(Fcb);
@@ -438,7 +438,7 @@ NTSTATUS HfspFlushFile(PHFSP_FCB Fcb)
     HfspMetaLeave(Vcb);
     Status = HfspStatus(e);
     if (e) InterlockedExchange(&Fcb->Dirty, 1);
-    else if (Fcb->Info.alloc != OldAlloc) Status = Remap(Fcb);
+    else if (Fcb->Info.alloc != OldAlloc) Status = HfspRemap(Fcb);
 out:
     ExReleaseResourceLite(&Fcb->Main);
     return Status;

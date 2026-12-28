@@ -1529,8 +1529,9 @@ enum { CONV_FILES, CONV_NODES, CONV_CHECK, CONV_SETTLE, CONV_WIPE, CONV_END };
 struct moved { uint64_t start, len, to; };
 struct apfs_conv {
     uint8_t phase, self, commits;       /* self : dans le flux en cours, un bloc peut servir deux fois */
-    uint32_t klen, chunk, n, cap, npend;
-    uint64_t stream, oid, hint;
+    uint8_t gate;                       /* seul le flux only peut changer de place ; want : le premier autre rencontre */
+    uint32_t klen, n, cap, npend;
+    uint64_t stream, oid, hint, wipe, only, want;
     uint64_t done, total;
     struct moved *m, pend[CONV_WORK];
     uint8_t key[CONV_KEY];              /* reprendre a cet enregistrement */
@@ -1661,7 +1662,7 @@ static int conv_extent(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v
     return e;
 }
 
-/* Un enregistrement du catalogue : 0 rien a faire, 1 fait, negatif : erreur. look : ne rien faire, dire seulement s'il y a a faire. */
+/* Un enregistrement du catalogue : 0 rien a faire, 1 fait, 2 pas permis cette fois (gate), negatif : erreur. look : ne rien faire, dire seulement s'il y a a faire. */
 static int conv_record(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v, const struct ap_rec *r, const struct ap_key *k, int look, uint32_t *left)
 {
     struct ap_tree t = ap_cat(f);
@@ -1673,6 +1674,7 @@ static int conv_record(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v
         e = ext_read(c, f, r, k, &x);
         if (e || !x.phys || x.crypto != CLEAR) return e;
         if (look) return 1;
+        if (v->gate && k->id != v->only) { v->want = k->id; return 2; }
         e = conv_extent(c, f, v, k->id, x, ahead, left);
         return e ? e : 1;
     }
@@ -1704,7 +1706,8 @@ static int conv_files(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v,
     struct ap_tree t = ap_cat(f);
     uint32_t left = CONV_BLOCKS, work = 0, seen = 0;
     int e = HFSP_OK;
-    while (!e && left && work < CONV_WORK && seen < CONV_SCAN) {
+    v->want = 0;
+    while (!e && left && !v->want && work < CONV_WORK && seen < CONV_SCAN) {
         struct ap_key want = { 0, 0, NULL, 0 }, k;
         struct ap_pos p;
         struct ap_rec r;
@@ -1776,13 +1779,22 @@ static int conv_nodes(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v,
 
 static int conv_op(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v, int *end, int *found)
 {
-    struct apfs_conv was = *v;
-    int e = v->phase == CONV_FILES ? conv_files(c, f, v, 0, end, found) : conv_nodes(c, f, v, 0, end, found);
-    if (e) *v = was;
-    return e;
+    *v = v[1];                          /* AP_RUN peut recommencer */
+    *end = 0;
+    return v->phase == CONV_FILES ? conv_files(c, f, v, 0, end, found) : conv_nodes(c, f, v, 0, end, found);
 }
 
-int apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, int *done)
+void apfs_convert_progress(const struct apfs_ct *c, const struct apfs_fs *f, int *phase, uint64_t *done, uint64_t *total)
+{
+    const struct apfs_conv *v = f->conv;
+    *phase = v && v->phase >= CONV_WIPE;
+    *total = !v ? 0 : *phase ? c->blocks : v->total;
+    *done = !v ? 0 : *phase ? v->wipe : v->done;
+    if (*done > *total) *done = *total;
+    *done *= c->block_size; *total *= c->block_size;
+}
+
+int apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, uint64_t *stream, int *done)
 {
     struct apfs_conv *v = f->conv;
     int e = allowed(c, f), end = 0, found = 0;
@@ -1791,19 +1803,20 @@ int apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, int *done)
     if (!f->mixed) { *done = 1; return HFSP_OK; }
     if (!f->key) return HFSP_E_LOCKED;
     if (!v) {
-        v = f->conv = c->ops->alloc(c->ctx, sizeof(*v));
+        v = f->conv = c->ops->alloc(c->ctx, 2 * sizeof(*v));        /* le second : etat d'avant l'operation en cours */
         if (!v) return HFSP_E_NOMEM;
         memset(v, 0, sizeof(*v));
         v->total = f->s.used;
     }
     switch (v->phase) {
-    case CONV_FILES: case CONV_NODES: {
-        struct apfs_conv was = *v;
+    case CONV_FILES: case CONV_NODES:
+        v->gate = stream != NULL; v->only = stream ? *stream : 0;
+        v[1] = *v;
         AP_RUN(c, e, conv_op(c, f, v, &end, &found));
-        if (e) { struct moved *m = v->m; was.m = m; *v = was; return e; }     /* rien n'a ete fait : la liste, elle, n'a pas change */
+        if (e) { *v = v[1]; return e; }
         moved_keep(c, v);
+        if (stream && v->want) *stream = v->want;
         break;
-    }
     case CONV_CHECK:                    /* tout est relu avant d'annoncer que c'est fini */
         if (v->commits) e = conv_nodes(c, f, v, 1, &end, &found);
         else e = conv_files(c, f, v, 1, &end, &found);
@@ -1820,9 +1833,9 @@ int apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, int *done)
         end = !c->w->fq[1].n || v->commits++ > 16;
         break;
     case CONV_WIPE:                     /* l'espace libre garde les anciens blocs, et des fichiers supprimes bien avant */
-        e = ap_wipe_free(c, &v->chunk);
+        e = ap_wipe_free(c, &v->wipe);
         if (e) return e;
-        end = v->chunk == ~0u;
+        end = v->wipe == ~0ull;
         break;
     default: {
         uint32_t i;

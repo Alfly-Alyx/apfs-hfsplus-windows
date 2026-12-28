@@ -54,4 +54,22 @@ typedef struct { ULONG Locked, Unlocked; } HFSP_STATE;
  * ERROR_INVALID_PARAMETER : rien n'y est deverrouille. */
 #define FSCTL_HFSP_LOCK CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA16, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+/* Chiffre un volume APFS qui a deja un contenu, pendant qu'il sert. Sur le volume, avec le privilege SeManageVolumePrivilege.
+ * Entree : cette structure, suivie du mot de passe en UTF-8. Seed : octets tires au hasard par l'appelant (BCryptGenRandom), qui les efface.
+ * Rend la main des que le volume est protege par le mot de passe ; la suite se fait en arriere-plan, et reprend apres une coupure ou un
+ * debranchement des que le volume est deverrouille. D'ici la fin, ni un Mac ni une version plus ancienne n'ouvre ce volume.
+ * ERROR_NOT_SUPPORTED : instantanes, ou conteneur qui a deja un volume chiffre. */
+#define FSCTL_HFSP_ENCRYPT CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA17, METHOD_BUFFERED, FILE_ANY_ACCESS)
+typedef struct { ULONG Volume, Size; UCHAR Seed[96]; } HFSP_ENCRYPT;
+
+/* Ou en est ce chiffrement. Sur le dossier racine ou le volume. */
+#define FSCTL_HFSP_ENCRYPTING CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA18, METHOD_BUFFERED, FILE_ANY_ACCESS)
+typedef struct {
+    ULONG Volume;           /* 0 : aucun chiffrement en cours */
+    ULONG Phase;            /* 0 : donnees ; 1 : effacement de l'espace libre, qui garde d'anciennes donnees en clair */
+    ULONGLONG Done, Total;  /* octets, a peu pres ; Total nul : pas encore repris */
+    LONG Error;             /* dernier NTSTATUS : STATUS_DISK_FULL, il attend de la place */
+    ULONG Zero;
+} HFSP_PROGRESS;
+
 #endif

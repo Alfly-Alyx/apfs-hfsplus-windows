@@ -768,7 +768,7 @@ int apfs_map_file(struct apfs_ct *c, struct apfs_fs *f, const struct apfs_info *
         if (!len || len % c->block_size || k.num % c->block_size || k.num < at || k.num >> 56 ||
             (block && (block >= c->blocks || len / c->block_size > c->blocks - block))) { e = HFSP_E_CORRUPT; break; }
         if (k.num > at) e = map_add(c, m, at, APFS_HOLE, k.num - at, 0);
-        if (!e) e = map_add(c, m, k.num, block ? block * c->block_size : APFS_HOLE, len, !f->key || !block ? block : f->mixed && !(le64(r.v) & EXT_TWEAK) ? CLEAR : le64(r.v + 16));
+        if (!e) e = map_add(c, m, k.num, block ? block * c->block_size : APFS_HOLE, len, !block ? 0 : !f->key || (f->mixed && !(le64(r.v) & EXT_TWEAK)) ? CLEAR : le64(r.v + 16));
         at = k.num + len;
         if (e) break;
     }

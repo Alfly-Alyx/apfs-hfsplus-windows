@@ -120,7 +120,7 @@ static long left_clear(void)
 static int conv(int steps)
 {
     int e = 0, done = 0;
-    while (!e && !done && steps--) { e = apfs_convert_step(&vol.u.a, &vol.u.a.fs[numero - 1], &done); nstep++; }
+    while (!e && !done && steps--) { e = apfs_convert_step(&vol.u.a, &vol.u.a.fs[numero - 1], NULL, &done); nstep++; }
     return e ? e : done;
 }
 

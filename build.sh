@@ -8,7 +8,7 @@ CF="-target x86_64-w64-mingw32 -std=gnu11 -O2 -g0 -fms-extensions -ffreestanding
  -D_WIN64 -D_AMD64_ -DNTDDI_VERSION=0x0A000000 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 ${DBG:+-DDBG=1} ${ESSAI:+-DHFSP_ESSAI=1} \
  -isystem /usr/x86_64-w64-mingw32/include -isystem /usr/x86_64-w64-mingw32/include/ddk \
  -Wall -Wextra -Wframe-larger-than=1024"
-for f in core/recognize core/hfsp core/hfsp_log core/hfsp_write core/hfsp_tables core/apfs core/crypt core/cs core/apfs_crypt core/apfs_tables core/apfs_tree core/apfs_tx core/apfs_write core/alias core/pack core/deflate core/lzfse/lzfse_decode_base core/lzfse/lzfse_fse core/lzfse/lzvn_decode_base core/lzfse/libzbitmap core/fs driver/init driver/disk driver/mount driver/create driver/read driver/info driver/dir driver/write driver/press driver/change driver/link driver/letter; do
+for f in core/recognize core/hfsp core/hfsp_log core/hfsp_write core/hfsp_tables core/apfs core/crypt core/cs core/apfs_crypt core/apfs_tables core/apfs_tree core/apfs_tx core/apfs_write core/apfs_newkey core/alias core/pack core/deflate core/lzfse/lzfse_decode_base core/lzfse/lzfse_fse core/lzfse/lzvn_decode_base core/lzfse/libzbitmap core/fs driver/init driver/disk driver/mount driver/create driver/read driver/info driver/dir driver/write driver/press driver/change driver/link driver/letter driver/convert; do
   rm -f "$O/$(basename $f).o"
   # Le decodeur LZFSE garde un en-tete de 770 octets sur la pile ; il n'appelle rien.
   clang $CF $(case $f in */lzfse_decode_base) echo -Wframe-larger-than=1100;; esac) -c "$f.c" -o "$O/$(basename $f).o" &
@@ -16,12 +16,12 @@ done
 wait    # une compilation ratee laisse un .o manquant : l'edition de liens echoue
 # L'editeur de liens de GNU : Windows refuse de charger (erreur 487) les pilotes que produit ld.lld.
 x86_64-w64-mingw32-ld --subsystem native:10.0 --major-os-version 10 --minor-os-version 0 -e DriverEntry --image-base 0x140000000 \
-  --dynamicbase --nxcompat --no-insert-timestamp --allow-multiple-definition -s -o "$O/apfshfsd.sys" "$O"/recognize.o "$O"/hfsp.o "$O"/hfsp_log.o "$O"/hfsp_write.o "$O"/hfsp_tables.o "$O"/apfs.o "$O"/crypt.o "$O"/cs.o "$O"/apfs_crypt.o "$O"/apfs_tables.o "$O"/apfs_tree.o "$O"/apfs_tx.o "$O"/apfs_write.o "$O"/alias.o "$O"/pack.o "$O"/deflate.o "$O"/lzfse_decode_base.o "$O"/lzfse_fse.o "$O"/lzvn_decode_base.o "$O"/libzbitmap.o "$O"/fs.o "$O"/init.o "$O"/disk.o "$O"/mount.o \
-  "$O"/create.o "$O"/read.o "$O"/info.o "$O"/dir.o "$O"/write.o "$O"/press.o "$O"/change.o "$O"/link.o "$O"/letter.o -L/usr/x86_64-w64-mingw32/lib -lntoskrnl -lhal
+  --dynamicbase --nxcompat --no-insert-timestamp --allow-multiple-definition -s -o "$O/apfshfsd.sys" "$O"/recognize.o "$O"/hfsp.o "$O"/hfsp_log.o "$O"/hfsp_write.o "$O"/hfsp_tables.o "$O"/apfs.o "$O"/crypt.o "$O"/cs.o "$O"/apfs_crypt.o "$O"/apfs_tables.o "$O"/apfs_tree.o "$O"/apfs_tx.o "$O"/apfs_write.o "$O"/apfs_newkey.o "$O"/alias.o "$O"/pack.o "$O"/deflate.o "$O"/lzfse_decode_base.o "$O"/lzfse_fse.o "$O"/lzvn_decode_base.o "$O"/libzbitmap.o "$O"/fs.o "$O"/init.o "$O"/disk.o "$O"/mount.o \
+  "$O"/create.o "$O"/read.o "$O"/info.o "$O"/dir.o "$O"/write.o "$O"/press.o "$O"/change.o "$O"/link.o "$O"/letter.o "$O"/convert.o -L/usr/x86_64-w64-mingw32/lib -lntoskrnl -lhal
 ls -l "$O/apfshfsd.sys"
 # Tous les moteurs, pour les programmes qui montent un volume eux-memes.
 FS="core/recognize.c core/hfsp.c core/hfsp_log.c core/hfsp_write.c core/hfsp_tables.c core/apfs.c core/crypt.c core/cs.c core/apfs_crypt.c core/apfs_tables.c \
- core/apfs_tree.c core/apfs_tx.c core/apfs_write.c core/alias.c core/pack.c core/deflate.c core/lzfse/lzfse_decode_base.c core/lzfse/lzfse_fse.c core/lzfse/lzvn_decode_base.c core/lzfse/libzbitmap.c core/fs.c"
+ core/apfs_tree.c core/apfs_tx.c core/apfs_write.c core/apfs_newkey.c core/alias.c core/pack.c core/deflate.c core/lzfse/lzfse_decode_base.c core/lzfse/lzfse_fse.c core/lzfse/lzvn_decode_base.c core/lzfse/libzbitmap.c core/fs.c"
 # Bibliotheque de formatage pour VolFormat.
 x86_64-w64-mingw32-gcc -shared -O2 -s -static -Wall -fno-strict-aliasing -Wno-address-of-packed-member \
   -mno-ms-bitfields -D__USE_MINGW_ANSI_STDIO=1 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Iformat/apfs -o "$O/apfshfs-format.dll" \
@@ -32,7 +32,7 @@ ls -l "$O/apfshfs-format.dll"
 x86_64-w64-mingw32-gcc -shared -O2 -s -static -Wall -Wextra -Wno-sign-compare -Wno-unused-parameter -fno-strict-aliasing -Wno-address-of-packed-member \
   -mno-ms-bitfields -D__USE_MINGW_ANSI_STDIO=1 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DMOT_DE_PASSE -Iformat/apfs -Icore -o "$O/uapfscrypt.dll" \
   format/commande.c format/commande.def format/apfshfs-format.c format/volformat/volume.c format/apfs/*.c outils/console.c outils/motdepasse.c outils/textes.c outils/bitlocker.c \
-  core/hfsp_format.c core/apfs_newkey.c $FS -ladvapi32 -lntdll -lcredui -lole32
+  core/hfsp_format.c $FS -ladvapi32 -lntdll -lcredui -lole32
 ls -l "$O/uapfscrypt.dll"
 # Clic droit d'un lecteur : deverrouiller, verrouiller.
 x86_64-w64-mingw32-gcc -shared -O2 -s -static -Wall -Wextra -D__USE_MINGW_ANSI_STDIO=1 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -o "$O/apfshfs-menu.dll" \

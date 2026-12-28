@@ -92,7 +92,7 @@ int main(int c, char **a)
             if ((e = apfs_convert_start(&v.u.a, &v.u.a.fs[0], (const uint8_t *)convertir, (uint32_t)strlen(convertir), &g))) DIE("depart du chiffrement %d", e);
             before = v.u.a.fs[0].s.used;
         }
-        if (convertir && i >= n / 4 && v.u.a.fs[0].mixed && rnd(2)) { int done; e = apfs_convert_step(&v.u.a, &v.u.a.fs[0], &done); if (e && e != HFSP_E_NOSPACE) DIE("chiffrement %d", e); steps++; }
+        if (convertir && i >= n / 4 && v.u.a.fs[0].mixed && rnd(2)) { int done; e = apfs_convert_step(&v.u.a, &v.u.a.fs[0], NULL, &done); if (e && e != HFSP_E_NOSPACE) DIE("chiffrement %d", e); steps++; }
         k = (int)rnd((uint32_t)nn); if (!nm[k].used) continue;
         b = &bd[nm[k].body]; if ((e = look(k, &inf))) DIE("nom %d", e);
         if (w < 60 && b->size) {
@@ -120,7 +120,7 @@ int main(int c, char **a)
     }
     if (convertir) {
         int done = 0; long early = steps;
-        while (!done) { if ((e = apfs_convert_step(&v.u.a, &v.u.a.fs[0], &done))) DIE("chiffrement %d", e); steps++; }
+        while (!done) { if ((e = apfs_convert_step(&v.u.a, &v.u.a.fs[0], NULL, &done))) DIE("chiffrement %d", e); steps++; }
         printf("chiffre en %ld etapes, dont %ld entre les operations ; blocs du volume : %llu au depart, %llu a la fin\n", steps, early, (unsigned long long)before, (unsigned long long)v.u.a.fs[0].s.used);
     }
     check("fin"); if ((e = fs_rw_end(&v))) DIE("fermeture %d", e); fs_unmount(&v);

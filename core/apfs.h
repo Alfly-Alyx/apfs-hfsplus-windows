@@ -128,8 +128,12 @@ int  apfs_find_key(struct apfs_ct *c, const struct apfs_fs *f, const uint8_t *pa
 int  apfs_set_key(struct apfs_ct *c, struct apfs_fs *f, const uint8_t key[32]);
 /* Chiffre un volume qui a deja un contenu, par petites operations entre lesquelles il sert normalement. Chaque morceau est recopie chiffre
  * ailleurs, puis remplace l'ancien dans une meme transaction : apres une coupure, on reprend simplement. Le depart est dans
- * apfs_newkey.h. *done : fini ; done et total comptent des blocs. HFSP_E_NOSPACE : pas assez de place pour continuer, rien de perdu. */
-int  apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, int *done);
+ * apfs_newkey.h. *done : fini. HFSP_E_NOSPACE : pas assez de place pour continuer, rien de perdu.
+ * stream nul : tout peut changer de place. Sinon, seules les donnees du flux *stream le peuvent ; *stream devient celui de l'appel suivant :
+ * qui garde des cartes (apfs_map_file) de ce flux doit alors les relire. */
+int  apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, uint64_t *stream, int *done);
+/* En octets, a peu pres ; phase : 0 donnees et catalogue, 1 effacement de l'espace libre. total nul : pas encore commence depuis le montage. */
+void apfs_convert_progress(const struct apfs_ct *c, const struct apfs_fs *f, int *phase, uint64_t *done, uint64_t *total);
 void apfs_convert_drop(struct apfs_ct *c, struct apfs_fs *f);
 /* Indice laisse par le proprietaire, en UTF-8. HFSP_E_NOTFOUND : aucun. */
 int  apfs_hint(struct apfs_ct *c, const struct apfs_fs *f, uint8_t *out, uint32_t max, uint32_t *len);
