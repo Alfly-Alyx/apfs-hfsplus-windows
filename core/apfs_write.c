@@ -897,7 +897,7 @@ static int do_packed(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t
 static int do_mark(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, const char *name, int on)
 {
     uint8_t v[5];
-    v[4] = '1';
+    v[4] = (uint8_t)('0' + on);
     if (on) return xattr_put(c, f, id, name, 2, v, 1);
     on = xattr_drop(c, f, id, name);
     return on == HFSP_E_NOTFOUND ? HFSP_OK : on;

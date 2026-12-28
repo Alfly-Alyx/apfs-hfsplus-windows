@@ -91,6 +91,7 @@ static int vol_info(struct fs_vol *v, uint32_t i, struct fs_info *o)
     }
     from_apfs(v, i + 1, &a, o);
     if (v->root.vol != o->vol) o->parent = v->root.id;
+    if (!e) o->marked = (uint8_t)fs_marked(v, o);
     return HFSP_OK;
 }
 
@@ -129,6 +130,7 @@ static int mount_apfs(struct fs_vol *v)
         struct fs_info t;
         int e = vol_info(v, i, &t);
         if (e) return e;
+        if (!i || !t.marked) v->root.marked = t.marked;         /* tous, ou aucun */
         if (t.create && (!v->create || t.create < v->create)) v->create = t.create;
         if (t.modify > v->root.modify) v->root.modify = v->root.access = t.modify;
     }
@@ -157,6 +159,7 @@ static int mount_hfsp(struct fs_vol *v)
     if (e) return e;
     from_hfsp(v, &i, &v->root);
     v->root.parent = v->root.id;
+    v->root.marked = (uint8_t)fs_marked(v, &v->root);
     return HFSP_OK;
 }
 
@@ -954,6 +957,7 @@ static int set_link(struct fs_vol *v, struct fs_info *i)
     uint16_t *t;
     uint32_t n;
     int form;
+    if (i->kind == HFSP_DIR) { i->marked = (uint8_t)fs_marked(v, i); return HFSP_OK; }
     if (i->compressed && i->kind == HFSP_FILE) return pack_size(v, i);
     if (i->alias && i->kind == HFSP_FILE) {
         int dir;
@@ -979,6 +983,7 @@ int fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name,
               struct fs_info *out, uint16_t *real, uint16_t *real_len)
 {
     int e = v->broken ? HFSP_E_CORRUPT : v->shut ? v->shut : lookup(v, dir, name, len, out, real, real_len);
+    if (!e && out->kind == HFSP_FILE && !out->compressed) out->marked = (uint8_t)fs_marked(v, out);
     if (!e) e = set_link(v, out);
     return e;
 }
@@ -1532,6 +1537,8 @@ static int press_finish(struct fs_vol *v, struct fs_press *p)
     return e ? e : press_write(v, p, 0, p->head, p->head_len);
 }
 
+void fs_press_follow(struct fs_press *p, const struct fs_info *i) { p->i.parent = i->parent; }
+
 int fs_press_end(struct fs_vol *v, struct fs_press *p, struct fs_info *i)
 {
     uint32_t vol = p->i.vol, len = PACK_HEAD;
@@ -1569,21 +1576,45 @@ int fs_marked(struct fs_vol *v, const struct fs_info *i)
     uint8_t b[16];
     uint64_t size, stream;
     uint32_t len;
-    if ((i->kind != HFSP_DIR && i->kind != HFSP_FILE) || v->broken || v->shut || (v->type == FS_APFS && !i->vol)) return 0;
-    return !(v->type == FS_APFS ? apfs_xattr(&v->u.a, vol_of(v, i), i->id, mark_name, &d, &size, &stream)
-                                : hfsp_xattr(&v->u.h, (uint32_t)i->id, mark_name, b, sizeof(b), &len));
+    int e;
+    if ((i->kind != HFSP_DIR && i->kind != HFSP_FILE) || v->broken || v->shut) return 0;
+    if (v->type == FS_APFS && !i->vol) return v->root.marked;
+    e = v->type == FS_APFS ? apfs_xattr(&v->u.a, vol_of(v, i), i->id, mark_name, &d, &size, &stream)
+                           : hfsp_xattr(&v->u.h, (uint32_t)i->id, mark_name, b, sizeof(b), &len);
+    if (e) return 0;
+    if (v->type != FS_APFS) { d = b; size = len; stream = 0; }
+    return !stream && size == 1 && *d == '2' ? FS_MARK_TRIED : FS_MARK_WANTED;
 }
 
-int fs_mark(struct fs_vol *v, const struct fs_info *i, int on)
+int fs_mark(struct fs_vol *v, struct fs_info *i, int mark)
 {
-    int e = can_write(v, i);
+    int e;
+    if (v->type == FS_APFS && !i->vol) {        /* dossier des volumes : chacun d'eux */
+        uint32_t k, n = 0;
+        if (!v->writable) return HFSP_E_READONLY;
+        for (k = 0, e = HFSP_OK; !e && k < v->u.a.nfs; k++) {
+            struct fs_info t;
+            memset(&t, 0, sizeof(t));
+            t.vol = k + 1; t.id = APFS_ROOT_ID; t.kind = HFSP_DIR;
+            if (can_write(v, &t)) continue;
+            n++;
+            e = fs_mark(v, &t, mark);
+        }
+        if (!e && !n) e = HFSP_E_READONLY;
+        if (!e) i->marked = v->root.marked = (uint8_t)mark;
+        return e;
+    }
+    e = can_write(v, i);
     if (e) return e;
-    if (i->kind != HFSP_DIR && i->kind != HFSP_FILE) return HFSP_E_INVAL;
-    if (!on == !fs_marked(v, i)) return HFSP_OK;
-    e = v->type == FS_APFS ? apfs_mark(&v->u.a, vol_of(v, i), i->id, mark_name, on)
-                           : hfsp_mark(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id, mark_name, on);
+    if ((i->kind != HFSP_DIR && i->kind != HFSP_FILE) || mark < 0 || mark > FS_MARK_TRIED) return HFSP_E_INVAL;
+    if (mark != fs_marked(v, i))
+        e = v->type == FS_APFS ? apfs_mark(&v->u.a, vol_of(v, i), i->id, mark_name, mark)
+                               : hfsp_mark(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id, mark_name, mark);
     refresh(v);
-    return e;
+    if (e) return e;
+    i->marked = (uint8_t)mark;
+    if (i->root) v->root.marked = i->marked;
+    return HFSP_OK;
 }
 
 int fs_can_press(const struct fs_vol *v)

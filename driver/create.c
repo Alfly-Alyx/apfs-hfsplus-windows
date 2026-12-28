@@ -20,10 +20,10 @@ static VOID FreeFcb(PHFSP_FCB Fcb)
     HfspFree(Fcb);
 }
 
-/* Vcb.Lock tenu exclusif. Un fichier a valider reste en memoire jusqu'a HfspFlushVolume. */
+/* Vcb.Lock tenu exclusif. Un fichier a valider reste en memoire jusqu'a HfspFlushVolume, un fichier a compresser jusqu'a son tour. */
 VOID HfspDerefFcb(PHFSP_FCB Fcb)
 {
-    if (--Fcb->Refs == 0 && (!Fcb->Dirty || Fcb->Vcb->Dead)) FreeFcb(Fcb);
+    if (--Fcb->Refs == 0 && ((!Fcb->Dirty && !Fcb->PressDue) || Fcb->Vcb->Dead)) FreeFcb(Fcb);
 }
 
 static VOID FreeCcb(PHFSP_CCB Ccb)
@@ -197,6 +197,7 @@ static NTSTATUS NewAttributes(PHFSP_VCB Vcb, struct fs_info *Info, PUNICODE_STRI
 /* Cree le dernier element de Path dans le dossier *Info, qui devient le nouvel element. */
 static NTSTATUS MakeNew(PHFSP_VCB Vcb, PIO_STACK_LOCATION Sp, struct fs_info *Info, PUNICODE_STRING Path, BOOLEAN IsDir)
 {
+    BOOLEAN Press = Info->marked && !(Sp->Parameters.Create.Options & FILE_NO_COMPRESSION);
     struct fs_info Dir = *Info;
     UNICODE_STRING Leaf;
     int e;
@@ -205,7 +206,10 @@ static NTSTATUS MakeNew(PHFSP_VCB Vcb, PIO_STACK_LOCATION Sp, struct fs_info *In
     if (HfspDotName(&Leaf)) return STATUS_OBJECT_NAME_INVALID;
     HfspMetaEnter(Vcb);
     e = fs_create(&Vcb->V, &Dir, (const uint16_t *)Leaf.Buffer, Leaf.Length / sizeof(WCHAR), IsDir, Info);
+    /* Dans un dossier marque : un sous-dossier l'est aussi ; un fichier sera compresse a sa fermeture. */
+    if (!e && Press && IsDir) (VOID)fs_mark(&Vcb->V, Info, FS_MARK_WANTED);
     HfspMetaLeave(Vcb);
+    if (!e && Press) Info->marked = FS_MARK_WANTED;
     if (e == HFSP_E_INVAL) return STATUS_OBJECT_NAME_INVALID;
     if (e) return HfspStatus(e);
     return NewAttributes(Vcb, Info, Path, Sp->Parameters.Create.FileAttributes);
@@ -362,7 +366,8 @@ static NTSTATUS OpenLocked(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     Overwrite = !Volume && !Created && Kind == FcbFile &&
                 (Disp == FILE_SUPERSEDE || Disp == FILE_OVERWRITE || Disp == FILE_OVERWRITE_IF);
     if (NT_SUCCESS(Status)) Status = GetFcb(Vcb, Kind, Volume ? NULL : &Info, &Fcb);
-    if (NT_SUCCESS(Status) && !Volume && Kind == FcbFile && Fcb->Info.compressed && !Fcb->Pack && (Access & (FILE_READ_DATA | FILE_EXECUTE))) {
+    if (NT_SUCCESS(Status) && !Volume && Kind == FcbFile && Fcb->Info.compressed && !Fcb->Pack &&
+        (Overwrite || (Access & (FILE_READ_DATA | FILE_EXECUTE | FILE_WRITE_DATA | FILE_APPEND_DATA)))) {
         int e;                          /* compresse par macOS : methode inconnue, donc refus plutot qu'un fichier vide trompeur */
         ExAcquireResourceExclusiveLite(&Vcb->Meta, TRUE);
         e = fs_pack_open(&Vcb->V, &Fcb->Info, &Fcb->Pack);
@@ -382,12 +387,6 @@ static NTSTATUS OpenLocked(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
             Status = IoCheckShareAccess(Access, Sp->Parameters.Create.ShareAccess, Fo, &Fcb->Share, TRUE);
         else
             IoSetShareAccess(Access, Sp->Parameters.Create.ShareAccess, Fo, &Fcb->Share);
-        if (NT_SUCCESS(Status) && Kind == FcbFile && Fcb->Info.compressed && (Extra & (FILE_WRITE_DATA | FILE_APPEND_DATA))) {
-            ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
-            Status = HfspUnpack(Fcb);
-            ExReleaseResourceLite(&Fcb->Main);
-            if (!NT_SUCCESS(Status)) { IoRemoveShareAccess(Fo, &Fcb->Share); Irp->IoStatus.Information = HFSP_CONTENT; }
-        }
         if (NT_SUCCESS(Status) && Overwrite) {
             Fo->SectionObjectPointer = &Fcb->Section;
             ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
@@ -453,7 +452,7 @@ NTSTATUS HfspCleanup(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     PHFSP_FCB Fcb = Fo->FsContext;
     PHFSP_CCB Ccb = Fo->FsContext2;
     KIRQL Irql;
-    BOOLEAN Unlocked;
+    BOOLEAN Unlocked, Press = FALSE;
 
     if (!Fcb || !Ccb) return STATUS_SUCCESS;
     Unlocked = Vcb->LockFile == Fo;
@@ -479,6 +478,7 @@ NTSTATUS HfspCleanup(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
                 (Fcb->Section.DataSectionObject ||
                  Fcb->Header.AllocationSize.QuadPart >= Fcb->Header.FileSize.QuadPart + (LONGLONG)Vcb->V.block_size))
                 HfspSetDirty(Fcb);
+            Press = HfspWantsPress(Fcb);
         }
     }
     IoRemoveShareAccess(Fo, &Fcb->Share);
@@ -496,6 +496,7 @@ NTSTATUS HfspCleanup(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     ExReleaseResourceLite(&Vcb->Lock);
     if (Unlocked) ExReleaseResourceLite(&Global.Lock);
     if (Unlocked) FsRtlNotifyVolumeEvent(Fo, FSRTL_VOLUME_UNLOCK);
+    if (Press) HfspPressClosed(Fcb);            /* garde en memoire par Fo jusqu'a IRP_MJ_CLOSE */
     return STATUS_SUCCESS;
 }
 

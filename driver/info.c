@@ -20,6 +20,7 @@ ULONG HfspAttributes(const struct fs_info *I, const WCHAR *Name, ULONG Chars)
     if (!I->root &&
         (I->invisible || (Chars > 1 && Name[0] == L'.' && !(Chars == 2 && Name[1] == L'.'))))
         a |= FILE_ATTRIBUTE_HIDDEN;
+    if (HfspCompressed(I) && !I->link) a |= FILE_ATTRIBUTE_COMPRESSED;
     if (I->link) a |= FILE_ATTRIBUTE_REPARSE_POINT | (I->link == FS_LINK_DIR ? FILE_ATTRIBUTE_DIRECTORY : 0);
     return a ? a : FILE_ATTRIBUTE_NORMAL;
 }
@@ -36,10 +37,18 @@ static VOID Basic(PHFSP_FCB Fcb, PHFSP_CCB Ccb, PFILE_BASIC_INFORMATION o)
     o->FileAttributes = HfspAttributes(&Fcb->Info, Ccb->Path.Buffer + b, n - b);
 }
 
+/* Place prise sur le disque. */
+static LARGE_INTEGER Taken(PHFSP_FCB Fcb)
+{
+    LARGE_INTEGER n = Fcb->Header.AllocationSize;
+    if (Fcb->Kind == FcbFile && Fcb->Info.compressed) n.QuadPart = (LONGLONG)Fcb->Info.alloc;
+    return n;
+}
+
 static VOID Standard(PHFSP_FCB Fcb, PFILE_STANDARD_INFORMATION o)
 {
     RtlZeroMemory(o, sizeof(*o));
-    o->AllocationSize = Fcb->Header.AllocationSize;
+    o->AllocationSize = Taken(Fcb);
     o->EndOfFile = Fcb->Header.FileSize;
     o->NumberOfLinks = Fcb->Info.links ? Fcb->Info.links : 1;
     o->Directory = Fcb->Kind == FcbDir || Fcb->Info.link == FS_LINK_DIR;
@@ -98,7 +107,7 @@ static NTSTATUS QueryInfo(PIRP Irp, PIO_STACK_LOCATION Sp)
         o->LastAccessTime = b.LastAccessTime;
         o->LastWriteTime = b.LastWriteTime;
         o->ChangeTime = b.ChangeTime;
-        o->AllocationSize = Fcb->Header.AllocationSize;
+        o->AllocationSize = Taken(Fcb);
         o->EndOfFile = Fcb->Header.FileSize;
         o->FileAttributes = b.FileAttributes;
         break;
@@ -135,6 +144,17 @@ static NTSTATUS QueryInfo(PIRP Irp, PIO_STACK_LOCATION Sp)
         Used = h + CopyName(o->NameInformation.FileName, Len - h, &Ccb->Path, &Status);
         break;
     }
+    case FileCompressionInformation: {          /* GetCompressedFileSize */
+        PFILE_COMPRESSION_INFORMATION o = Buf;
+        NEED(FILE_COMPRESSION_INFORMATION);
+        RtlZeroMemory(o, sizeof(*o));
+        o->CompressedFileSize = Taken(Fcb);
+        if (HfspCompressed(&Fcb->Info)) {
+            o->CompressionFormat = COMPRESSION_FORMAT_LZNT1;    /* le seul que Windows sache nommer */
+            o->CompressionUnitShift = o->ChunkShift = 16;
+        }
+        break;
+    }
     case FileStreamInformation: {
         static const UNICODE_STRING Data = RTL_CONSTANT_STRING(L"::$DATA");
         PFILE_STREAM_INFORMATION o = Buf;
@@ -144,7 +164,7 @@ static NTSTATUS QueryInfo(PIRP Irp, PIO_STACK_LOCATION Sp)
         o->NextEntryOffset = 0;
         o->StreamNameLength = Data.Length;
         o->StreamSize = Fcb->Header.FileSize;
-        o->StreamAllocationSize = Fcb->Header.AllocationSize;
+        o->StreamAllocationSize = Taken(Fcb);
         Used = h + CopyName(o->StreamName, Len - h, &Data, &Status);
         break;
     }
@@ -227,7 +247,7 @@ NTSTATUS HfspQueryVolume(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
         if (Len < sizeof(FILE_FS_ATTRIBUTE_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
         RtlInitUnicodeString(&Fs, (PCWSTR)Vcb->V.fsname);
         o->FileSystemAttributes = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK | FILE_SUPPORTS_REPARSE_POINTS |
-                                  (Vcb->V.type == FS_HFSP && Vcb->V.u.h.plain ? 0 : FILE_SUPPORTS_HARD_LINKS) |
+                                  (Vcb->V.type == FS_HFSP && Vcb->V.u.h.plain ? 0 : FILE_SUPPORTS_HARD_LINKS | FILE_FILE_COMPRESSION) |
                                   (Vcb->V.writable ? 0 : FILE_READ_ONLY_VOLUME) |
                                   (Vcb->V.case_sensitive ? FILE_CASE_SENSITIVE_SEARCH : 0);
         o->MaximumComponentNameLength = HFSP_NAME_MAX;

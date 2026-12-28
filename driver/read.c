@@ -68,7 +68,12 @@ static ULONG Valid(PHFSP_FCB Fcb, LONGLONG Off, ULONG Len)
 
 static VOID HoldPaging(PHFSP_FCB Fcb)
 {
-    if (Fcb->Pack) ExAcquireResourceExclusiveLite(&Fcb->Paging, TRUE); else ExAcquireResourceSharedLite(&Fcb->Paging, TRUE);
+    if (!Fcb->Pack) {
+        ExAcquireResourceSharedLite(&Fcb->Paging, TRUE);
+        if (!Fcb->Pack) return;         /* compresse pendant l'attente : le prendre exclusif */
+        ExReleaseResourceLite(&Fcb->Paging);
+    }
+    ExAcquireResourceExclusiveLite(&Fcb->Paging, TRUE);
 }
 
 NTSTATUS HfspRead(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
@@ -88,7 +93,7 @@ NTSTATUS HfspRead(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
         Irp->MdlAddress = NULL;
         return STATUS_SUCCESS;
     }
-    if (Fcb->Info.compressed && !Fcb->Pack) return STATUS_NOT_SUPPORTED;
+    if (Fcb->Info.compressed && !Fcb->Pack && !NT_SUCCESS(Status = HfspOpenPack(Fcb))) return Status;
     if (Off.HighPart == -1 && Off.LowPart == FILE_USE_FILE_POINTER_POSITION) Off = Fo->CurrentByteOffset;
     Irp->IoStatus.Information = 0;
     if (!Len) return STATUS_SUCCESS;
@@ -240,9 +245,10 @@ static NTSTATUS NTAPI SectionAcquire(PFS_FILTER_CALLBACK_DATA Data, PVOID *Conte
     ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
     if (Data->Parameters.AcquireForSectionSynchronization.SyncType != SyncTypeCreateSection)
         return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
-    if (Fcb->Kind == FcbFile && Fcb->Info.split && !Fcb->Deleted &&
+    if (Fcb->Kind == FcbFile && Fcb->Info.kind == HFSP_FILE && !Fcb->Deleted && fs_can_write(&Fcb->Vcb->V, &Fcb->Info) &&
         (Protect == PAGE_READWRITE || Protect == PAGE_EXECUTE_READWRITE)) {
-        Status = HfspOwn(Fcb, 0, Fcb->Info.alloc);
+        Status = HfspPlain(Fcb);
+        if (NT_SUCCESS(Status) && Fcb->Info.split) Status = HfspOwn(Fcb, 0, Fcb->Info.alloc);
         if (!NT_SUCCESS(Status)) { ExReleaseResourceLite(&Fcb->Main); return Status; }
     }
     return Fcb->Share.Writers ? STATUS_FILE_LOCKED_WITH_WRITERS : STATUS_FILE_LOCKED_WITH_ONLY_READERS;

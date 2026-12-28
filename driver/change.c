@@ -138,7 +138,8 @@ VOID HfspOverlay(PHFSP_VCB Vcb, struct fs_info *Info)
     PHFSP_FCB f = Info->kind == HFSP_DIR ? NULL : FindFcb(Vcb, Info);
     if (!f) return;
     Info->size = (uint64_t)f->Header.FileSize.QuadPart;
-    Info->alloc = (uint64_t)f->Header.AllocationSize.QuadPart;
+    Info->alloc = f->Info.compressed ? f->Info.alloc : (uint64_t)f->Header.AllocationSize.QuadPart;
+    Info->compressed = f->Info.compressed; Info->marked = f->Info.marked;
     Info->create = f->Info.create; Info->modify = f->Info.modify; Info->access = f->Info.access;
     Info->locked = f->Info.locked; Info->invisible = f->Info.invisible;
 }
@@ -380,7 +381,7 @@ NTSTATUS HfspSetInfo(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
             if (Len < sizeof(LARGE_INTEGER)) { Status = STATUS_INFO_LENGTH_MISMATCH; break; }
             Size = ((PLARGE_INTEGER)Buf)->QuadPart;
             if (Fcb->Kind != FcbFile || Size < 0) Status = STATUS_INVALID_PARAMETER;
-            else if (Fcb->Info.compressed || Fcb->Info.kind != HFSP_FILE) Status = STATUS_ACCESS_DENIED;
+            else if (Fcb->Info.kind != HFSP_FILE) Status = STATUS_ACCESS_DENIED;
             else Status = Class == FileEndOfFileInformation ? HfspResize(Fcb, Fo, Size) : HfspSetAllocation(Fcb, Fo, Size);
             if (NT_SUCCESS(Status)) HfspNotify(Vcb, &Ccb->Path, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED);
             break;

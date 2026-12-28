@@ -140,6 +140,7 @@ VOID HfspPurge(PHFSP_VCB Vcb)
         Fcb->Refs++;
     }
     while (Fcb) {
+        if (Vcb->Dead || Vcb->Closing) HfspDropPress(Fcb);
         if (Fcb->Section.ImageSectionObject) MmFlushImageSection(&Fcb->Section, MmFlushForWrite);
         if (Fcb->Section.DataSectionObject) CcPurgeCacheSection(&Fcb->Section, NULL, 0, FALSE);
         if (Fcb->Section.DataSectionObject) (VOID)MmForceSectionClosed(&Fcb->Section, TRUE);
@@ -224,9 +225,10 @@ static VOID LockIdle(PHFSP_VCB Vcb)
 {
     LARGE_INTEGER Wait;
     Wait.QuadPart = -200000ll;          /* 20 ms */
+    InterlockedIncrement(&Vcb->Wanted);
     for (;;) {
         ExAcquireResourceExclusiveLite(&Global.Lock, TRUE);
-        if (Vcb->Magic != VCB_MAGIC || !Vcb->Busy) return;
+        if (Vcb->Magic != VCB_MAGIC || !Vcb->Busy) { InterlockedDecrement(&Vcb->Wanted); return; }
         ExReleaseResourceLite(&Global.Lock);
         KeDelayExecutionThread(KernelMode, FALSE, &Wait);
     }
@@ -496,6 +498,7 @@ static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Code == FSCTL_IS_VOLUME_MOUNTED) return Vcb->Dead ? STATUS_VOLUME_DISMOUNTED : STATUS_SUCCESS;
     if (Code == FSCTL_GET_REPARSE_POINT || Code == FSCTL_SET_REPARSE_POINT || Code == FSCTL_DELETE_REPARSE_POINT)
         return HfspReparse(Vcb, Irp, Sp);
+    if (Code == FSCTL_GET_COMPRESSION || Code == FSCTL_SET_COMPRESSION) return HfspCompression(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_TRIM) return TrimAll(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_GATHER) return HfspGather(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_UNLOCK) return OpenLocked(Vcb, Irp, Sp);

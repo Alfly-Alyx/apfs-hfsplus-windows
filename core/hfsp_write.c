@@ -1477,7 +1477,8 @@ int hfsp_packed(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t siz
 int hfsp_mark(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, const char *name, int on)
 {
     struct packed a;
-    a.parent = parent; a.cnid = cnid; a.name = name; a.attr = (const uint8_t *)"1"; a.len = on != 0;
+    uint8_t b = (uint8_t)('0' + on);
+    a.parent = parent; a.cnid = cnid; a.name = name; a.attr = &b; a.len = on != 0;
     return with_rec(v, &a, do_mark);
 }
 

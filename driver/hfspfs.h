@@ -56,6 +56,8 @@ typedef struct _HFSP_VCB {
     BOOLEAN Dead;                   /* disque retire ou volume demonte */
     BOOLEAN Gone;                   /* disque retire : plus aucun acces */
     BOOLEAN Purging;                /* protege par Global.Lock */
+    LONG Wanted;                    /* quelqu'un attend que Busy retombe : la compression s'arrete */
+    LONG PressDue;                  /* fichiers a compresser quand ils seront restes fermes un moment */
     BOOLEAN Checking;               /* montage ou verification : ignorer DO_VERIFY_VOLUME */
     ULONG Sector;
     ULONGLONG Size;
@@ -82,6 +84,10 @@ typedef struct _HFSP_FCB {
     LONG Dirty;                     /* taille, date ou donnees plus recentes que le disque */
     ULONG FlushPass;
     BOOLEAN DeletePending, Deleted;
+    LONG Changes;                   /* change avec le contenu ou sa place : une compression en cours repart de zero */
+    BOOLEAN Settle;                 /* valider comme si personne ne l'avait ouvert ; protege par Main */
+    BOOLEAN PressDue;               /* a compresser ; protege par Vcb.Lock, garde le Fcb en memoire */
+    LONGLONG Quiet;                 /* heure de la derniere fermeture */
     BOOLEAN TimeSet;                /* date de modification choisie par un programme */
     BOOLEAN MapStale;
     BOOLEAN Copying;                /* copie vers le cache en cours ; protege par Main */
@@ -193,6 +199,18 @@ NTSTATUS HfspWriteFile(PHFSP_VCB Vcb, PHFSP_FCB Fcb, PIRP Irp, PIO_STACK_LOCATIO
 NTSTATUS HfspResize(PHFSP_FCB Fcb, PFILE_OBJECT Fo, LONGLONG Size);
 NTSTATUS HfspUnpack(PHFSP_FCB Fcb);
 VOID HfspFreshMap(PHFSP_FCB Fcb);
+
+/* press.c : compression au format de macOS */
+#define HfspChanged(Fcb) ((void)InterlockedIncrement(&(Fcb)->Changes))
+/* Ce fichier doit-il etre montre comme compresse ? */
+#define HfspCompressed(I) ((I)->compressed || (I)->marked)
+NTSTATUS HfspPlain(PHFSP_FCB Fcb);      /* avant de changer le contenu ; Main tenu exclusif */
+NTSTATUS HfspOpenPack(PHFSP_FCB Fcb);
+NTSTATUS HfspCompression(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp);
+BOOLEAN HfspWantsPress(PHFSP_FCB Fcb);
+VOID HfspPressClosed(PHFSP_FCB Fcb);
+VOID HfspDropPress(PHFSP_FCB Fcb);
+NTSTATUS HfspStartPress(VOID);
 NTSTATUS HfspGather(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp);
 NTSTATUS HfspOwn(PHFSP_FCB Fcb, ULONGLONG From, ULONGLONG To);
 NTSTATUS HfspSetAllocation(PHFSP_FCB Fcb, PFILE_OBJECT Fo, LONGLONG Size);

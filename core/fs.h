@@ -28,6 +28,7 @@ struct fs_info {
     uint8_t kind, compressed, invisible, locked, root;
     uint8_t link;               /* lien symbolique lisible : FS_LINK_FILE ou FS_LINK_DIR ; sinon 0 */
     uint8_t alias;              /* alias du Finder ; suivi (link) si sa cible est dans ce volume, jamais modifiable */
+    uint8_t marked;             /* FS_MARK_* : dossiers ; fichiers trouves par fs_lookup */
     uint8_t split;              /* APFS : appeler fs_own avant d'ecrire des donnees */
     uint64_t create, modify, access;    /* heures Windows */
     uint64_t size, alloc;
@@ -104,9 +105,12 @@ int  fs_can_press(const struct fs_vol *v);
 int  fs_press_begin(struct fs_vol *v, const struct fs_info *i, struct fs_press **p);
 int  fs_press_step(struct fs_vol *v, struct fs_press *p, uint32_t chunks, int *done);     /* morceaux de 64 Kio */
 int  fs_press_end(struct fs_vol *v, struct fs_press *p, struct fs_info *i);
-/* Dossier dont les nouveaux fichiers sont a compresser : une marque a nous, sans effet pour macOS. */
+/* Marque a nous, sans effet pour macOS. Dossier : ses nouveaux fichiers sont a compresser. Fichier ordinaire : a compresser
+ * (FS_MARK_WANTED), ou il n'y gagnerait rien tant qu'il ne change pas (FS_MARK_TRIED). 0 : aucune. */
+void fs_press_follow(struct fs_press *p, const struct fs_info *i);      /* le fichier a change de dossier */
+enum { FS_MARK_WANTED = 1, FS_MARK_TRIED };
 int  fs_marked(struct fs_vol *v, const struct fs_info *i);
-int  fs_mark(struct fs_vol *v, const struct fs_info *i, int on);
+int  fs_mark(struct fs_vol *v, struct fs_info *i, int mark);
 void fs_map_free(struct fs_vol *v, struct fs_map *m);
 /* *disk = FS_HOLE : ces octets sont des zeros. */
 int  fs_map_offset(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *disk, uint64_t *run);

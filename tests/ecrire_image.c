@@ -217,10 +217,15 @@ static void reunite(void)
 static int press(void)
 {
     struct fs_info inf; struct fs_press *p; int e, done = 0, i = pick(rnd(8) ? 0 : 1);
-    if (!i) return 0;
+    if (!i) {                                   /* la racine */
+        inf = vol.root;
+        if ((e = fs_mark(&vol, &inf, m[0].mark ^ 1))) return e;
+        m[0].mark ^= 1;
+        return vol.root.marked == m[0].mark ? 0 : HFSP_E_CORRUPT;
+    }
     if ((e = get(i, &inf)) == HFSP_E_NOMEM) return e; else if (e) DIE("compresser : introuvable %d", e);
     if (m[i].dir || !rnd(5)) {
-        int on = (int)rnd(2);
+        int on = (int)rnd(m[i].dir ? 2 : 3);
         if ((e = fs_mark(&vol, &inf, on))) return e;
         m[i].mark = on;
         nmarks++; return 0;
@@ -331,11 +336,12 @@ static int compare(struct fs_vol *v, const struct obj *o, int n, int say)
             }
             if (e != HFSP_E_END) { bad++; if (say) fprintf(stderr, "liste %d\n", e); }
         }
+        if (!i && presser && nomem < 0 && (v->root.marked != o[0].mark || fs_marked(v, &v->root) != o[0].mark)) { bad++; if (say) fprintf(stderr, "marque de la racine\n"); }
         if (!i) continue;
         e = fs_lookup(v, D(o[o[i].parent].cnid), o[i].name, (uint32_t)o[i].len, &inf, nm, &l);
         if (e || inf.id != o[i].cnid || (inf.kind == HFSP_DIR) != o[i].dir || l != o[i].len || memcmp(nm, o[i].name, 2 * l) ||
             (!o[i].dir && inf.size > o[i].size)) { bad++; if (say) fprintf(stderr, "objet %d : %d\n", i, e); continue; }
-        if (presser && nomem < 0 && fs_marked(v, &inf) != o[i].mark) { bad++; if (say) fprintf(stderr, "marque %d\n", i); }
+        if (presser && nomem < 0 && (fs_marked(v, &inf) != o[i].mark || (!inf.compressed && inf.marked != o[i].mark))) { bad++; if (say) fprintf(stderr, "marque %d\n", i); }
         if (!o[i].dir) {
             struct fs_map map; uint64_t off = 0;
             if (inf.size != o[i].size) { partial++; if (say) fprintf(stderr, "taille %d : %llu au lieu de %llu\n", i, (unsigned long long)inf.size, (unsigned long long)o[i].size); }

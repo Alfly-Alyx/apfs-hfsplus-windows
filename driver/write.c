@@ -70,6 +70,7 @@ static NTSTATUS Grow(PHFSP_FCB Fcb, ULONGLONG Need)
     ULONGLONG More;
     int e;
     if (Need <= Fcb->Info.alloc) return Fcb->MapStale ? Remap(Fcb) : STATUS_SUCCESS;
+    HfspChanged(Fcb);
     /* Aucune avance a la premiere ecriture : beaucoup de petits fichiers laisseraient autant de trous derriere eux. */
     More = Fcb->Info.alloc ? min(max(Need / 8, 0x10000ull), 0x1000000ull) : 0;
     HfspMetaEnter(Vcb);
@@ -93,6 +94,7 @@ NTSTATUS HfspOwn(PHFSP_FCB Fcb, ULONGLONG From, ULONGLONG To)
     To = min(To, Fcb->Info.alloc);
     if (From >= To || (From >= Fcb->OwnFrom && To <= Fcb->OwnTo)) return STATUS_SUCCESS;
     From &= ~(OWN_CHUNK - 1);
+    HfspChanged(Fcb);
     To = min((To + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1), Fcb->Info.alloc);
     /* Les anciens blocs peuvent etre rendus, puis perdre leur contenu, des que Meta est lache :
      * personne ne doit lire par l'ancienne carte. */
@@ -159,6 +161,7 @@ NTSTATUS HfspGather(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     else if (Fcb->Info.link || Fcb->Info.compressed) Status = STATUS_NOT_SUPPORTED;
     else if (b->Done == HFSP_COUNT) { Status = CountRuns(Fcb, &g.extents, &g.target, &g.at); g.done = 1; }
     else {
+        HfspChanged(Fcb);
         ExAcquireResourceExclusiveLite(&Fcb->Paging, TRUE);
         HfspMetaEnter(Vcb);
         e = fs_gather(&Vcb->V, &Fcb->Info, &g);
@@ -313,6 +316,8 @@ NTSTATUS HfspResize(PHFSP_FCB Fcb, PFILE_OBJECT Fo, LONGLONG Size)
     int e = HFSP_OK;
     New.QuadPart = Size;
     if (Size == Fcb->Header.FileSize.QuadPart) return STATUS_SUCCESS;
+    Status = HfspPlain(Fcb);
+    if (!NT_SUCCESS(Status)) return Status;
     if (Size > Fcb->Header.FileSize.QuadPart) {
         Status = Grow(Fcb, (ULONGLONG)Size);
         New = Fcb->Header.FileSize;
@@ -349,7 +354,7 @@ VOID HfspFastIo(PHFSP_FCB Fcb)
         FsRtlAreThereCurrentFileLocks(&Fcb->Locks) ? FastIoIsQuestionable : FastIoIsPossible;
 }
 
-/* Fichier compresse par macOS, ouvert en ecriture : il redevient ordinaire. Main tenu exclusif. Paging l'est aussi
+/* Fichier compresse, avant sa premiere ecriture : il redevient ordinaire. Main tenu exclusif. Paging l'est aussi
  * jusqu'au bout : une lecture en cours suivrait sinon des blocs deja rendus. */
 NTSTATUS HfspUnpack(PHFSP_FCB Fcb)
 {
@@ -378,7 +383,10 @@ NTSTATUS HfspUnpack(PHFSP_FCB Fcb)
 
 NTSTATUS HfspSetAllocation(PHFSP_FCB Fcb, PFILE_OBJECT Fo, LONGLONG Size)
 {
+    NTSTATUS Status;
     if (Size < Fcb->Header.FileSize.QuadPart) return HfspResize(Fcb, Fo, Size);
+    Status = HfspPlain(Fcb);
+    if (!NT_SUCCESS(Status)) return Status;
     return Grow(Fcb, (ULONGLONG)Size);
 }
 
@@ -412,7 +420,7 @@ NTSTATUS HfspFlushFile(PHFSP_FCB Fcb)
     /* Avant de lire ValidDataLength : ce qui arrive ensuite remettra Dirty. */
     if (!InterlockedExchange(&Fcb->Dirty, 0)) goto out;
 
-    Last = Fcb->Handles == 0;
+    Last = Fcb->Handles == 0 || Fcb->Settle;
     if (Last && Fcb->Header.ValidDataLength.QuadPart < Fcb->Header.FileSize.QuadPart) {
         Status = HfspOwn(Fcb, (ULONGLONG)Fcb->Header.ValidDataLength.QuadPart, (ULONGLONG)Fcb->Header.FileSize.QuadPart);
         if (!NT_SUCCESS(Status)) { InterlockedExchange(&Fcb->Dirty, 1); goto out; }
@@ -425,7 +433,7 @@ NTSTATUS HfspFlushFile(PHFSP_FCB Fcb)
     Size = (ULONGLONG)Fcb->Header.ValidDataLength.QuadPart;
     OldAlloc = Fcb->Info.alloc;
     HfspMetaEnter(Vcb);
-    e = fs_set_size(&Vcb->V, &Fcb->Info, Size, !Last);
+    e = Fcb->Info.compressed ? HFSP_OK : fs_set_size(&Vcb->V, &Fcb->Info, Size, !Last);     /* compresse : sa date seulement */
     if (!e) e = fs_set_info(&Vcb->V, &Fcb->Info, HFSP_SET_MODIFY);
     HfspMetaLeave(Vcb);
     Status = HfspStatus(e);
@@ -487,6 +495,7 @@ VOID HfspSetClosing(PHFSP_VCB Vcb, BOOLEAN Closing)
         if (Fcb->Kind != FcbFile) continue;
         ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
         HfspFastIo(Fcb);
+        HfspChanged(Fcb);
         ExReleaseResourceLite(&Fcb->Main);
     }
 }
@@ -634,9 +643,10 @@ NTSTATUS HfspWriteFile(PHFSP_VCB Vcb, PHFSP_FCB Fcb, PIRP Irp, PIO_STACK_LOCATIO
     if (!Len) return STATUS_SUCCESS;
     if (PagingIo) {
         if (Off.QuadPart < 0 || (Off.LowPart & (Vcb->Sector - 1))) return STATUS_INVALID_PARAMETER;
+        if (Fcb->Info.compressed) return STATUS_ACCESS_DENIED;  /* n'arrive pas : une projection en ecriture le rend ordinaire */
         return WriteValid(Fcb, Fo, Irp, (ULONGLONG)Off.QuadPart, Len, TRUE);
     }
-    if (Fcb->Info.compressed || Fcb->Info.kind != HFSP_FILE) return STATUS_ACCESS_DENIED;
+    if (Fcb->Info.kind != HFSP_FILE) return STATUS_ACCESS_DENIED;
     if (Direct) {                       /* une faute de page ici prendrait Paging : avant les verrous */
         PVOID Va;
         Status = HfspMapUser(Irp, Len, IoReadAccess, &Va);
@@ -668,6 +678,7 @@ NTSTATUS HfspWriteFile(PHFSP_VCB Vcb, PHFSP_FCB Fcb, PIRP Irp, PIO_STACK_LOCATIO
         else if (Fcb->Deleted) Status = STATUS_FILE_DELETED;
         else if (Direct && ((Off.LowPart | Len) & (Vcb->Sector - 1))) Status = STATUS_INVALID_PARAMETER;
         else if (!FsRtlCheckLockForWriteAccess(&Fcb->Locks, Irp)) Status = STATUS_FILE_LOCK_CONFLICT;
+        if (NT_SUCCESS(Status)) Status = HfspPlain(Fcb);
         if (NT_SUCCESS(Status) && Off.QuadPart + Len > Old) {
             Status = Grow(Fcb, (ULONGLONG)Off.QuadPart + Len);
             if (NT_SUCCESS(Status)) Status = SetSize(Fcb, Fo, Off.QuadPart + Len);
