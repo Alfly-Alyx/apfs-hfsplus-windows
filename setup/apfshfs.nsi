@@ -18,6 +18,20 @@ Unicode true
     WriteRegStr HKLM "${CHKDSK}\${FORMAT}" "OptimizeDefrag" "%1 /D"
     WriteRegStr HKLM "${CHKDSK}\${FORMAT}" "OptimizeTrim" "%1 /L"
 !macroend
+
+; Remplace un fichier de System32 (redirection desactivee) ; s'il est en service, au redemarrage.
+!macro REMPLACER DOSSIER FICHIER
+    ClearErrors
+    SetOverwrite try
+    File "/oname=${DOSSIER}\${FICHIER}" "${ENTREE}\${FICHIER}"
+    ${If} ${Errors}
+        File "/oname=${DOSSIER}\${FICHIER}.new" "${ENTREE}\${FICHIER}"
+        Delete /REBOOTOK "${DOSSIER}\${FICHIER}"
+        Rename /REBOOTOK "${DOSSIER}\${FICHIER}.new" "${DOSSIER}\${FICHIER}"
+        DetailPrint "$(NeedRestart)"
+    ${EndIf}
+    SetOverwrite on
+!macroend
 !define DESINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\ApfsHfs"
 Name "${NOM} 0.2 (test)" "APFS && HFS+ for Windows 0.2 (test)"
 OutFile "${SORTIE}"
@@ -90,15 +104,12 @@ Section
     File "volformat.ps1"
     File "optimisation.ps1"
     File "${ENTREE}\apfshfs-disk.exe"
-    File "${ENTREE}\uapfs.dll"
-    File "${ENTREE}\uhfs+.dll"
-    File "${ENTREE}\uhfs.dll"
-    ; Pour chkdsk, par le uraw.dll de VolFormat. Interface provisoire (sdk/volchk.h de VolFormat) ; sans ce module, sans effet.
-    WriteRegStr HKLM "${CHKDSK}\APFS" "Library" "$INSTDIR\uapfs.dll"
+    ; Pour chkdsk, par le uraw.dll de VolFormat (sdk/volchk.h de VolFormat) ; sans ce module, sans effet.
+    WriteRegStr HKLM "${CHKDSK}\APFS" "Library" "$SYSDIR\uapfs.dll"
     WriteRegStr HKLM "${CHKDSK}\APFS" "Signatures" "32:4E585342"
-    WriteRegStr HKLM "${CHKDSK}\HFS+" "Library" "$INSTDIR\uhfs+.dll"
+    WriteRegStr HKLM "${CHKDSK}\HFS+" "Library" "$SYSDIR\uhfs+.dll"
     WriteRegStr HKLM "${CHKDSK}\HFS+" "Signatures" "1024:482B0004 1024:48580005 1024:4244+1148:482B"
-    WriteRegStr HKLM "${CHKDSK}\HFS" "Library" "$INSTDIR\uhfs.dll"
+    WriteRegStr HKLM "${CHKDSK}\HFS" "Library" "$SYSDIR\uhfs.dll"
     WriteRegStr HKLM "${CHKDSK}\HFS" "Signatures" "1024:4244+1148!482B+1148!4858"
     ; defrag.com commun de VolFormat, s'il est installe : notre outil, %1 devient "X:" (sdk/volopt.h)
     !insertmacro OPTIMISER "APFS"
@@ -114,16 +125,12 @@ Section
 
     ; Un pilote de systeme de fichiers ne se decharge pas : une mise a jour attend le redemarrage.
     ${DisableX64FSRedirection}
-    ClearErrors
-    SetOverwrite try
-    File "/oname=$SYSDIR\drivers\apfshfsd.sys" "${ENTREE}\apfshfsd.sys"
-    ${If} ${Errors}
-        File "/oname=$SYSDIR\drivers\apfshfsd.new" "${ENTREE}\apfshfsd.sys"
-        Delete /REBOOTOK "$SYSDIR\drivers\apfshfsd.sys"
-        Rename /REBOOTOK "$SYSDIR\drivers\apfshfsd.new" "$SYSDIR\drivers\apfshfsd.sys"
-        DetailPrint "$(NeedRestart)"
-    ${EndIf}
-    SetOverwrite on
+    !insertmacro REMPLACER "$SYSDIR\drivers" "apfshfsd.sys"
+    ; La fenetre de reparation de Windows charge "U" + le nom du systeme de fichiers + ".dll", dans System32 seulement.
+    !insertmacro REMPLACER "$SYSDIR" "uapfs.dll"
+    !insertmacro REMPLACER "$SYSDIR" "uhfs+.dll"
+    !insertmacro REMPLACER "$SYSDIR" "uhfs.dll"
+    Delete /REBOOTOK "$INSTDIR\u*.dll"      ; leur place dans les premieres versions
     ; Lance avec Windows, pour que les disques internes soient montes au demarrage comme en NTFS. Sans groupe : le
     ; mode sans echec charge le groupe "File System" ; ainsi il demarre sans ce pilote, meme si celui-ci est en defaut.
     nsExec::ExecToLog '"$SYSDIR\sc.exe" create apfshfsd type= filesys start= system binPath= System32\drivers\apfshfsd.sys DisplayName= "APFS & HFS+ for Windows"'
@@ -190,6 +197,9 @@ Section "Uninstall"
     nsExec::ExecToLog '"$SYSDIR\sc.exe" delete apfshfsd'
     Pop $0
     Delete /REBOOTOK "$SYSDIR\drivers\apfshfsd.sys"
+    Delete /REBOOTOK "$SYSDIR\uapfs.dll"
+    Delete /REBOOTOK "$SYSDIR\uhfs+.dll"
+    Delete /REBOOTOK "$SYSDIR\uhfs.dll"
     ${EnableX64FSRedirection}
     DeleteRegKey HKLM "${CHKDSK}\APFS"
     DeleteRegKey HKLM "${CHKDSK}\HFS+"
@@ -202,9 +212,6 @@ Section "Uninstall"
     Delete "$INSTDIR\volformat.ps1"
     Delete "$INSTDIR\optimisation.ps1"
     Delete "$INSTDIR\apfshfs-disk.exe"
-    Delete /REBOOTOK "$INSTDIR\uapfs.dll"
-    Delete /REBOOTOK "$INSTDIR\uhfs+.dll"
-    Delete /REBOOTOK "$INSTDIR\uhfs.dll"
     Delete "$INSTDIR\LICENCE.txt"
     Delete "$INSTDIR\NOTICE.txt"
     Delete "$INSTDIR\Desinstaller.exe"

@@ -37,7 +37,11 @@ Clones, instantanés et liens restent intacts : un fichier qui partage ses blocs
 ## chkdsk
 `uapfs.dll`, `uhfs+.dll` et `uhfs.dll` exportent `ChkdskEx`, chacune pour un seul format ; sur un autre volume elles
 n'écrivent rien. `chkdsk` les atteint par le `uraw.dll` commun de VolFormat, que ce projet n'installe pas. `/f` répare, `/x` démonte d'abord.
-Ce module n'est pas encore publié.
+Ce module est dans les sources de VolFormat, pas encore dans une version publiée.
+
+### Fenêtre de réparation
+Quand un volume est abîmé, Windows peut proposer « Analyser et réparer », puis « Réparer ce lecteur », comme pour ses propres formats. Il demande
+l'état du volume au driver, puis charge « U » + le nom du système de fichiers + « .dll » depuis System32 : l'installateur y place donc les trois DLL.
 
 L'installateur inscrit aussi `apfshfs-disk.exe` pour le futur `defrag.com` commun de VolFormat, en option (brouillon, pas encore publié).
 

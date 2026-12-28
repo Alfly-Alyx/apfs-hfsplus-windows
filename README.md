@@ -36,7 +36,11 @@ Clones, snapshots and links stay intact: a file that shares its blocks is not mo
 
 ## chkdsk
 `uapfs.dll`, `uhfs+.dll` and `uhfs.dll` export `ChkdskEx`, each for one format only; on any other volume they write nothing.
-`chkdsk` reaches them through the common `uraw.dll` of VolFormat, which this project does not install. `/f` repairs, `/x` dismounts first. That module is not published yet.
+`chkdsk` reaches them through the common `uraw.dll` of VolFormat, which this project does not install. `/f` repairs, `/x` dismounts first. It is in the source code of VolFormat, not in a release yet.
+
+### Repair window
+When a volume is damaged, Windows can offer "Scan and fix", then "Repair this drive", as it does for its own formats. It asks the driver for the state
+of the volume, then loads "U" + the name of the filesystem + ".dll" from System32: that is why the installer puts the three DLLs there.
 
 The installer also registers `apfshfs-disk.exe` for the optional common `defrag.com` of VolFormat (draft, not published yet).
 

@@ -45,7 +45,8 @@ if (Test-Path "$Kit\ancien.exe") {
     Voir 'ancien driver retire' { "$(Test-Path "$cleSvc\openhfsp") $(Test-Path C:\Windows\System32\drivers\openhfsp.sys) $(Test-Path "$cleDes\OpenHfsPlus") $(Test-Path "$env:ProgramFiles\OpenHfsPlus")" } 'False False False False'
     Voir 'ancienne tache retiree' { @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -match 'OpenHFS' }).Count } 0
 }
-Voir 'fichiers installes' { ((Get-ChildItem $prog).Name | Sort-Object) -join ' ' } (('apfshfs-disk.exe apfshfs-format.dll Desinstaller.exe enregistrer.cmd LICENCE.txt NOTICE.txt optimisation.ps1 uapfs.dll uhfs.dll uhfs+.dll volformat.ps1' -split ' ' | Sort-Object) -join ' ')
+Voir 'fichiers installes' { ((Get-ChildItem $prog).Name | Sort-Object) -join ' ' } (('apfshfs-disk.exe apfshfs-format.dll Desinstaller.exe enregistrer.cmd LICENCE.txt NOTICE.txt optimisation.ps1 volformat.ps1' -split ' ' | Sort-Object) -join ' ')
+Voir 'DLL de reparation dans System32' { ('uapfs', 'uhfs+', 'uhfs' | ForEach-Object { Test-Path "C:\Windows\System32\$_.dll" }) -join ' ' } 'True True True'
 Voir 'aucun nom d editeur' { $u = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ApfsHfs; "$($u.DisplayName)|$($u.Publisher)|$((Get-ChildItem $prog -Recurse).VersionInfo.CompanyName -join '')" } 'APFS & HFS+ for Windows (test)||'
 Voir 'VolFormat installe' { Test-Path "$env:ProgramFiles\VolFormat\VolFormat.exe" }
 Voir 'formats ajoutes a VolFormat' { (Get-ChildItem $cleVF).PSChildName -join ',' } ($nosFormats -join ',')
@@ -375,6 +376,51 @@ foreach ($d in $abimes) {
     Voir "$d repare, plus rien a annoncer" { [Trim]::Sale($d) } '0'
     Voir "$d accepte l ecriture" { [IO.File]::WriteAllText("$d\apres.txt", 'ok'); Get-Content "$d\apres.txt" } 'ok'
 }
+Note '== fenetre de reparation de Windows'
+Vdisk 'abime.vhdx' 'detach vdisk'; Start-Sleep 1
+tar -xf "$Kit\abime.tgz" -C C:\essai
+Vdisk 'abime.vhdx' 'attach vdisk'; Start-Sleep 4
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type @'
+using System; using System.Threading; using System.Runtime.InteropServices;
+[ComImport, Guid("504b27aa-001f-4179-9ad0-663a37c317a9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IRepare { [PreserveSig] int Show(IntPtr w, [MarshalAs(UnmanagedType.LPWStr)] string d); }
+public static class Fenetre {       // la fenetre que Windows ouvre apres "Analyser et reparer" (non documentee)
+    [DllImport("user32")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+    public static void Clic(double x, double y) { SetCursorPos((int)x, (int)y); Thread.Sleep(300); mouse_event(2, 0, 0, 0, UIntPtr.Zero); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+    public static void Ouvrir(string d) {
+        var t = new Thread(() => { try { ((IRepare)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("a4c31131-ff70-4984-afd6-0609ced53ad6")))).Show(IntPtr.Zero, d); } catch (Exception) { } });
+        t.SetApartmentState(ApartmentState.STA); t.IsBackground = true; t.Start();
+    }
+}
+'@
+$tout = [Windows.Automation.Condition]::TrueCondition; $racine = [Windows.Automation.AutomationElement]::RootElement
+function Elements($d) {     # la fenetre de ce volume seulement
+    foreach ($w in $racine.FindAll('Children', $tout)) { if ($w.Current.ClassName -eq '#32770' -and $w.Current.Name -like "*($d)*") { $w.FindAll('Descendants', $tout) } }
+}
+function Textes($d) { @(Elements $d | ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ' | ' }
+function Presser($d, $nom) {
+    $e = Elements $d | Where-Object { $_.Current.Name -match $nom -and $_.Current.ControlType.ProgrammaticName -notlike '*Text*' } | Select-Object -First 1
+    if ($e) { $r = $e.Current.BoundingRectangle; [Fenetre]::Clic($r.X + $r.Width / 2, $r.Y + $r.Height / 2) }; [bool]$e
+}
+foreach ($d in $abimes) {
+    [IO.DriveInfo]::GetDrives() | Out-Null; try { [IO.Directory]::GetFileSystemEntries("$d\", '*', 'AllDirectories') | Out-Null } catch { }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    Voir "$d a reparer" { [Trim]::Sale($d) } '1'
+    Start-Process explorer.exe "$d\"; Start-Sleep 4        # un dossier ouvert, comme chez l'utilisateur
+    [Fenetre]::Ouvrir("$d\")
+    for ($i = 0; $i -lt 20 -and -not (Elements $d); $i++) { Start-Sleep -Milliseconds 500 }; Start-Sleep 1
+    Note "   $(Textes $d)"
+    Voir "$d, la fenetre propose de reparer" { Presser $d '^(Repair|R.parer)' }
+    for ($i = 0; $i -lt 30 -and (Textes $d) -notmatch 'Close|Fermer|Details'; $i++) { Start-Sleep -Milliseconds 500 }
+    Note "   $(Textes $d)"
+    Voir "$d, la fenetre annonce la reparation" { (Textes $d) -match 'successfully|bien .t. r.par|a .t. r.par' }
+    Presser $d '^(Close|Fermer)' | Out-Null
+    Voir "$d n est plus a reparer" { [Trim]::Sale($d) } '0'
+    Lancer "$Kit\apfshfs-disk.exe" "$d /C"; Voir "$d sans anomalie apres la fenetre" { $script:code } 0
+}
+(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() }
 if (Test-Path "$Kit\instant.tgz") {
     Note '== reparation d un volume APFS qui a des instantanes'
     tar -xf "$Kit\instant.tgz" -C C:\essai
@@ -521,6 +567,7 @@ Note '== desinstallation'
 $p = Start-Process "$prog\Desinstaller.exe" "/S _?=$prog" -PassThru -Wait
 Voir 'desinstallation silencieuse' { $p.ExitCode } 0
 Voir 'fichiers retires' { (Get-ChildItem $prog -Force -ErrorAction SilentlyContinue).Name -join ' ' } 'Desinstaller.exe'
+Voir 'DLL retirees de System32' { ('uapfs', 'uhfs+', 'uhfs' | ForEach-Object { Test-Path "C:\Windows\System32\$_.dll" }) -join ' ' } 'False False False'
 Voir 'formats retires de VolFormat' { @(Get-ChildItem $cleVF -ErrorAction SilentlyContinue).Count } 0
 Voir 'inscriptions chkdsk retirees' { Test-Path HKLM:\SOFTWARE\VolFormat\Checkers } 'False'
 Voir 'VolFormat garde' { Test-Path "$env:ProgramFiles\VolFormat\VolFormat.exe" }
