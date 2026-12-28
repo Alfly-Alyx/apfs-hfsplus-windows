@@ -85,6 +85,7 @@ static int vol_info(struct fs_vol *v, uint32_t i, struct fs_info *o)
     int e = apfs_get(&v->u.a, &v->u.a.fs[i], APFS_ROOT_ID, &a);
     if (e == HFSP_E_IO || e == HFSP_E_NOMEM) return e;
     if (e) {                    /* illisible : liste, mais son contenu rendra l'erreur */
+        if (e == HFSP_E_CORRUPT || e == HFSP_E_NOTFOUND) v->damaged = 1;
         memset(&a, 0, sizeof(a));
         a.id = APFS_ROOT_ID; a.kind = HFSP_DIR; a.links = 1;
     }
@@ -157,7 +158,41 @@ static int mount_hfsp(struct fs_vol *v)
     return HFSP_OK;
 }
 
-int fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+/* Volume reconnu par la reparation (memes signatures que outils/verifier.c), mais dont le montage a echoue. */
+static int mount_broken(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+{
+    static const uint16_t names[3][5] = { { 'A', 'P', 'F', 'S', 0 }, { 'H', 'F', 'S', '+', 0 }, { 'H', 'F', 'S', 0 } };
+    uint8_t b[512];
+    uint32_t k;
+    int e, kind;
+    memset(v, 0, sizeof(*v));
+    e = ops->read(ctx, 0, b, sizeof(b));
+    if (e) return e;
+    if (!memcmp(b + 32, "NXSB", 4)) {
+        kind = 0;
+        memcpy(v->uuid, b + 72, 8);
+    } else {
+        e = ops->read(ctx, 1024, b, sizeof(b));
+        if (e) return e;
+        if (!memcmp(b, "H+\0\4", 4) || !memcmp(b, "HX\0\5", 4)) { kind = 1; memcpy(v->uuid, b + 104, 8); }
+        else if (memcmp(b, "BD", 2) || !memcmp(b + 124, "HX", 2)) return HFSP_E_CORRUPT;
+        else kind = memcmp(b + 124, "H+", 2) ? 2 : 1;
+        /* Deux octets de signature ne suffisent pas pour HFS simple : la taille des blocs et le nom doivent etre plausibles. */
+        if (kind == 2 && ((b[20] | b[21] | b[22] | b[23]) == 0 || (b[22] & 1) || b[23] || !(b[18] | b[19]) || !b[36] || b[36] > 27))
+            return HFSP_E_CORRUPT;
+    }
+    v->type = kind ? FS_HFSP : FS_APFS;
+    v->u.h.plain = kind == 2;
+    v->fsname = names[kind];
+    v->block_size = 4096; v->total_blocks = part_size / 4096;
+    for (k = 0; k < sizeof(b); k++) v->stamp = (v->stamp ^ b[k]) * 0x100000001b3ull;
+    v->broken = v->damaged = 1;
+    v->root.id = v->root.parent = kind ? HFSP_ROOT_CNID : APFS_ROOT_ID;
+    v->root.kind = HFSP_DIR; v->root.links = 1; v->root.root = 1;
+    return HFSP_OK;
+}
+
+static int mount_any(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
 {
     int e;
     memset(v, 0, sizeof(*v));
@@ -173,8 +208,15 @@ int fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t p
     return e;
 }
 
+int fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+{
+    int e = mount_any(v, ops, ctx, part_size);
+    return e == HFSP_E_CORRUPT || e == HFSP_E_NOTFOUND ? mount_broken(v, ops, ctx, part_size) : e;
+}
+
 void fs_unmount(struct fs_vol *v)
 {
+    if (v->broken) return;
     if (v->type == FS_APFS) apfs_unmount(&v->u.a); else hfsp_unmount(&v->u.h);
 }
 
@@ -809,7 +851,7 @@ static void set_link(struct fs_vol *v, struct fs_info *i)
 int fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
               struct fs_info *out, uint16_t *real, uint16_t *real_len)
 {
-    int e = lookup(v, dir, name, len, out, real, real_len);
+    int e = v->broken ? HFSP_E_CORRUPT : lookup(v, dir, name, len, out, real, real_len);
     if (!e) set_link(v, out);
     return e;
 }
@@ -817,7 +859,7 @@ int fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name,
 int fs_readdir(struct fs_vol *v, const struct fs_info *dir, struct fs_pos *pos,
                uint16_t *name, uint16_t *len, struct fs_info *out)
 {
-    int e = next_entry(v, dir, pos, name, len, out);
+    int e = v->broken ? HFSP_E_CORRUPT : next_entry(v, dir, pos, name, len, out);
     if (!e) set_link(v, out);
     return e;
 }
@@ -867,6 +909,7 @@ int fs_rw_begin(struct fs_vol *v, uint32_t sector, uint64_t gmt, int32_t tz)
     uint32_t i;
     int e;
     v->tz = tz;
+    if (v->broken) return HFSP_E_CORRUPT;
     if (v->type == FS_APFS) {
         e = apfs_rw_begin(&v->u.a, sector, nt_to_ns(gmt));
         if (!e && v->root.vol && vol_of(v, &v->root)->ro) {     /* seul volume montre, et pas modifiable */

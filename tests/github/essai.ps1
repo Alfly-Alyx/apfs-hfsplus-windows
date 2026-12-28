@@ -332,6 +332,14 @@ function Evenements($d, $t) {
     $e = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 55; StartTime = $t } -ErrorAction SilentlyContinue | Where-Object { @($_.Properties | ForEach-Object { "$($_.Value)" }) -contains "$b" })
     $e | Select-Object -First 1 | ForEach-Object { Note "   $($_.ProviderName), niveau $($_.Level), $b : $($_.Message -replace '\s+', ' ')" }; $e.Count
 }
+function Ouvrir($d) { try { [IO.Directory]::GetFileSystemEntries("$d\").Count -gt 0 } catch { $e = $_.Exception; if ($e.InnerException) { $e = $e.InnerException }; "erreur $($e.HResult -band 0xffff)" } }
+# Lettres des cinq volumes de alertes.vhdx : HFS+ illisible, HFS+ mal demonte, HFS+ coupe, HFS illisible, APFS illisible.
+function Alertes($quoi) {
+    tar -xf "$Kit\alertes.tgz" -C C:\essai
+    @('select vdisk file="C:\essai\alertes.vhdx"', $quoi) | Set-Content C:\essai\g.txt -Encoding ascii; diskpart /s C:\essai\g.txt > C:\essai\g.log; Start-Sleep 4
+    @(Get-Partition -DiskNumber (Get-DiskImage C:\essai\alertes.vhdx).Number | Sort-Object Offset | ForEach-Object { "$($_.DriveLetter):" })
+}
+$noms = 'HFS+ HFS+ HFS+ HFS APFS'         # GetVolumeInformation doit repondre, meme si la racine est illisible
 Note '== volumes sains : rien a reparer'
 foreach ($d in 'P:', 'Q:', 'R:') { Voir "$d, aucun evenement 55 depuis le debut" { Evenements $d $debut } '0' }
 foreach ($d in 'P:', 'Q:', 'R:') { Voir "$d sain pour Windows" { [Trim]::Sale($d) } '0' }
@@ -456,9 +464,10 @@ if (Test-Path "$Kit\volformat.txt") {       # version de VolFormat a essayer, co
     }
     Vdisk 'abime.vhdx' 'detach vdisk'; Start-Sleep 1
     tar -xf "$Kit\abime.tgz" -C C:\essai
-    $t = Get-Date; Vdisk 'abime.vhdx' 'attach vdisk'
-    foreach ($d in $abimes) {       # le premier est abime des le montage, le second se decouvre a la lecture
-        if ($d -ne $abimes[0]) { Start-Sleep 8; try { [IO.Directory]::GetFileSystemEntries("$d\", '*', 'AllDirectories') | Out-Null } catch { }; [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
+    $t = Get-Date; Vdisk 'abime.vhdx' 'attach vdisk'; Start-Sleep 3; $l = Alertes 'attach vdisk'      # dans cet ordre : memes lettres qu'avant
+    Note "   lettres : $abimes $l"
+    foreach ($d in $abimes + $l[0, 1, 3, 4]) {       # le deuxieme se decouvre a la lecture, les autres au montage
+        if ($d -eq $abimes[1]) { Start-Sleep 8; try { [IO.Directory]::GetFileSystemEntries("$d\", '*', 'AllDirectories') | Out-Null } catch { }; [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
         $w = Attendre $d 'scan and fix|analyser et r'; Voir "$d, la question est posee" { [bool]$w }
         Voir "$d, analyser et reparer" { Appuyer $w '^(Scan and fix|Analyser et)' }
         $w = Attendre $d 'Repair drive|R.parer le'; Voir "$d, reparer le lecteur" { Appuyer $w '^(Repair drive|R.parer le)' }
@@ -469,6 +478,8 @@ if (Test-Path "$Kit\volformat.txt") {       # version de VolFormat a essayer, co
         Voir "$d, un seul evenement 55" { Evenements $d $t } '1'
     }
     schtasks /delete /tn 'VolFormat\Repair' /f | Out-Null
+    foreach ($d in $l) { Voir "$d s ouvre apres la reparation" { Ouvrir $d } }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers(); Vdisk 'alertes.vhdx' 'detach vdisk'; Start-Sleep 1
 }
 if (Test-Path "$Kit\instant.tgz") {
     Note '== reparation d un volume APFS qui a des instantanes'
@@ -487,17 +498,22 @@ if (Test-Path "$Kit\instant.tgz") {
 }
 if (Test-Path "$Kit\alertes.tgz") {
     Note '== trop abime pour etre ouvert, mal demonte sans journal, coupe pendant une ecriture'
-    tar -xf "$Kit\alertes.tgz" -C C:\essai
-    $t = Get-Date; Vdisk 'alertes.vhdx' 'attach vdisk'; Start-Sleep 4
-    $num = (Get-DiskImage C:\essai\alertes.vhdx).Number
-    $l = @(Get-Partition -DiskNumber $num | Sort-Object Offset | ForEach-Object { "$($_.DriveLetter):" }); Note "   lettres : $l"
-    function Ouvrir($d) { try { [IO.Directory]::GetFileSystemEntries("$d\").Count -gt 0 } catch { $e = $_.Exception; if ($e.InnerException) { $e = $e.InnerException }; "erreur $($e.HResult -band 0xffff)" } }
-    Voir 'trop abime : erreur 1393' { Ouvrir $l[0] } 'erreur 1393'; Note "   demande sur ce volume : $([Trim]::Sale($l[0]))"
+    $t = Get-Date; $l = Alertes 'attach vdisk readonly'; Note "   disque protege en ecriture, lettres : $l"
+    Voir 'protege : noms rendus' { ($l | ForEach-Object { ([IO.DriveInfo]$_).DriveFormat }) -join ' ' } $noms
+    Voir 'protege : aucun evenement 55' { ($l | ForEach-Object { Evenements $_ $t }) -join ' ' } '0 0 0 0 0'
+    Lancer "$Kit\apfshfs-disk.exe" "$($l[0]) /F"; Voir 'protege : reparation refusee' { $script:code -ne 0 -and $script:code -ne 1 }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers(); Vdisk 'alertes.vhdx' 'detach vdisk'; Start-Sleep 1
+    $t = Get-Date; $l = Alertes 'attach vdisk'; Note "   lettres : $l"
+    Voir 'noms rendus, meme illisibles' { ($l | ForEach-Object { ([IO.DriveInfo]$_).DriveFormat }) -join ' ' } $noms
+    foreach ($d in $l[0], $l[3], $l[4]) {
+        Voir "$d illisible : erreur 1392, comme en NTFS" { Ouvrir $d } 'erreur 1392'; Voir "$d illisible : a reparer" { [Trim]::Sale($d) } '1'
+        Voir "$d illisible : ecriture refusee" { try { [IO.File]::WriteAllText("$d\x.txt", 'x'); 'ecrit' } catch { 'refuse' } } 'refuse'
+    }
     Voir 'mal demonte sans journal : ouvert' { Ouvrir $l[1] }; Voir 'mal demonte sans journal : a reparer' { [Trim]::Sale($l[1]) } '1'
     Voir 'coupure rattrapee par le journal : ouvert' { Ouvrir $l[2] }; Voir 'coupure rattrapee par le journal : rien a reparer' { [Trim]::Sale($l[2]) } '0'
-    Voir 'evenements 55 : trop abime, mal demonte, coupure rattrapee' { ($l | ForEach-Object { Evenements $_ $t }) -join ' ' } '0 1 0'
+    Voir 'evenements 55, sauf coupure rattrapee' { ($l | ForEach-Object { Evenements $_ $t }) -join ' ' } '1 1 0 1 1'
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-    foreach ($d in $l[0], $l[1]) {
+    foreach ($d in $l[0], $l[1], $l[3], $l[4]) {
         Lancer "$Kit\apfshfs-disk.exe" "$d /F"; Voir "$d repare" { $script:code } 1
         Voir "$d s ouvre ensuite" { Ouvrir $d }; Voir "$d n est plus a reparer" { [Trim]::Sale($d) } '0'
     }

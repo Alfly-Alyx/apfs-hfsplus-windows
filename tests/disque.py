@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Assemble jusqu'a 4 images en un disque virtuel : disque.py sortie.vhd a.img [b.img ...]
+"""Assemble des images (4 au plus en MBR) en un disque virtuel : disque.py sortie.vhd a.img [b.img ...]
 sortie.vhd : MBR, partitions de type 07. sortie.vhdx : GPT ; "hfs:a.img" ou "apfs:a.img" donne le type d'Apple."""
 import os, struct, subprocess, sys, uuid, zlib
 
 TYPES = {"apfs": "7C3457EF-0000-11AA-AA11-00306543ECAC", "hfs": "48465300-0000-11AA-AA11-00306543ECAC",
          "": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"}
-out, imgs = sys.argv[1], sys.argv[2:6]
+out, imgs = sys.argv[1], sys.argv[2:]
 gpt = out.endswith(".vhdx")
 kinds = [i.split(":", 1)[0] if ":" in i else "" for i in imgs]
 imgs = [i.split(":", 1)[-1] for i in imgs]

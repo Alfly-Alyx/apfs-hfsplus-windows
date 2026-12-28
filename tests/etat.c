@@ -2,7 +2,7 @@
 /*
  * etat IMAGE : ce que le driver dirait a Windows de ce volume (FSCTL_IS_VOLUME_DIRTY), sans rien ecrire dans l'image.
  * montage : code de fs_mount ; ouverture : damaged et unclean au montage ; usage : structures invalides vues en listant tout.
- * Code de retour : 0 sain, 1 a reparer, 2 montage refuse car abime, 3 pas a nous ou non pris en charge.
+ * Code de retour : 0 sain, 1 a reparer, 2 illisible mais a reparer (broken), 3 pas a nous ou non pris en charge, 4 montage refuse car abime.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,11 +48,11 @@ int main(int c, char **a)
     d = malloc(size);
     if (!d || fread(d, 1, size, f) != size) return 9;
     e = fs_mount(&v, &ops, NULL, size);
-    if (e) { printf("montage %d\n", e); return e == HFSP_E_CORRUPT ? 2 : 3; }
+    if (e) { printf("montage %d\n", e); return e == HFSP_E_CORRUPT ? 4 : 3; }
     w = fs_rw_begin(&v, 512, 133500000000000000ull, 0);
     walk(&v.root, 0);
     printf("montage 0, ecriture %d, abime %d, mal demonte %d, usage %d, %d elements\n", w, v.damaged, v.unclean, seen, files);
-    e = v.damaged || v.unclean || seen;
+    e = v.broken ? 2 : v.damaged || v.unclean || seen;
     fs_unmount(&v);
     return e;
 }
