@@ -37,6 +37,8 @@
 #define EXT_TWEAK   (1ull << 56)        /* plage chiffree : son numero de cle est une position de chiffrement */
 #define EXT_AHEAD   (2ull << 56)        /* plage reservee au-dela de la taille */
 #define CRYPTO_SOFT 4ull                /* cle de tout le volume, note dans les flux d'un volume chiffre par logiciel */
+#define CLEAR       (~0ull)             /* dans une plage ou une carte : donnees encore en clair d'un volume en cours de chiffrement */
+#define FS_MIXED    (1ull << 62)        /* superbloc du volume, a nous : en cours de chiffrement. Bit inconnu ailleurs, donc volume refuse */
 #define HASH_MASK   0xfffffc00u
 #define NODE_HEAD   56u
 #define NODE_FOOT   40u
@@ -181,6 +183,8 @@ struct apfs_w {
 int  ap_begin(struct apfs_ct *c);
 int  ap_end(struct apfs_ct *c, int e);              /* e non nul : tout est annule */
 int  ap_commit(struct apfs_ct *c);
+/* Efface les blocs libres du morceau *chunk de l'espace. *chunk : le suivant ; ~0 : fini. */
+int  ap_wipe_free(struct apfs_ct *c, uint32_t *chunk);
 void ap_close(struct apfs_ct *c);
 /* Fait repasser l'appel apres une validation quand la place rendue n'est pas encore reutilisable. */
 #define AP_RUN(c, e, call) do { int ap_try; \
@@ -205,6 +209,8 @@ int  ap_put(struct apfs_ct *c, const struct ap_tree *t, const uint8_t *k, uint32
 int  ap_del(struct apfs_ct *c, const struct ap_tree *t, const uint8_t *k, uint32_t klen);   /* HFSP_E_NOTFOUND */
 /* Racine vide d'un arbre neuf : bloc, ou oid pour AP_CAT (note dans l'omap de t->fs). */
 int  ap_root_new(struct apfs_ct *c, const struct ap_tree *t, uint32_t subtype, uint64_t *root);
+/* Reecrit ailleurs, chiffre, un noeud encore en clair. */
+int  ap_node_seal(struct apfs_ct *c, const struct ap_tree *t, uint64_t oid);
 int  ap_node_free(struct apfs_ct *c, const struct ap_tree *t, uint64_t ref);
 int  ap_omap_set(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid, uint64_t block);
 

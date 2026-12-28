@@ -155,3 +155,37 @@ int apfs_encrypt_new(struct apfs_ct *c, struct apfs_fs *f, const uint8_t *pass, 
     e = ap_end(c, e);
     return e ? e : ap_commit(c);
 }
+
+int apfs_convert_start(struct apfs_ct *c, struct apfs_fs *f, const uint8_t *pass, uint32_t plen, const struct apfs_seed *seed)
+{
+    static const uint8_t state[24] = { 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0x87, 1, 0x41, 0x12, 1, 0, 0, 0 };
+    struct ap_tree t = ap_cat(f);
+    uint8_t k[8], *sb;
+    int e;
+    if (!c->w || f->err || f->ro || f->key || !plen) return HFSP_E_INVAL;
+    if (f->nsnap || f->snap || f->strange || le64(c->sb + 1296)) return HFSP_E_UNSUPPORTED;
+    e = ap_commit(c);           /* plus aucune page en attente : celles d'avant seraient ecrites en clair */
+    if (e) return e;
+    sb = c->ops->alloc(c->ctx, c->block_size);
+    if (!sb) return HFSP_E_NOMEM;
+    memcpy(sb, c->sb, c->block_size);
+    e = ap_begin(c);
+    if (!e) e = make_bags(c, f, pass, plen, seed);
+    if (!e && !(f->key = c->ops->alloc(c->ctx, sizeof(*f->key)))) e = HFSP_E_NOMEM;
+    if (!e) {
+        xts_init(f->key, seed->vek);
+        f->mixed = c->mixed = 1;
+        put64(k, CRYPTO_SOFT | (uint64_t)K_CRYPTO << 60);
+        e = ap_put(c, &t, k, 8, state, sizeof(state));
+        f->dirty = 1;
+    }
+    e = ap_end(c, e);
+    if (!e) e = ap_commit(c);
+    if (e) {
+        memcpy(c->sb, sb, c->block_size);
+        ap_key_drop(c, f);
+        f->mixed = c->mixed = 0;
+    }
+    c->ops->free(c->ctx, sb);
+    return e;
+}

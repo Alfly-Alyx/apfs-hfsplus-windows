@@ -1,12 +1,21 @@
 #!/bin/sh
 # Sur un Mac jetable : ce que notre moteur ou le driver a ecrit est-il sain et exact pour macOS ?
 # relire.sh DOSSIER : NOM.img.gz (disque GPT brut), NOM.txt (empreintes attendues), NOM.mdp (mot de passe d'essai, s'il y en a un).
+# NOM.refuse : volume a moitie chiffre par nous ; macOS doit le refuser, sans rien y ecrire.
 MDP=; rate=0
 dit() { echo "MAC $*"; }
 for g in "$1"/*.img.gz; do
   n=$(basename "$g" .img.gz); i="$1/$n.img"; gunzip -c "$g" > "$i"
   D=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$i" | head -1 | awk '{print $1}')
   sleep 2; C=$(diskutil list "$D" | awk '/Apple_APFS/{print $NF}'); m="/tmp/m.$n"; mkdir -p "$m"
+  if [ -f "$1/$n.refuse" ]; then
+    K=$(diskutil info -plist "$C" | plutil -extract APFSContainerReference raw - 2>/dev/null); a=$(shasum -a 256 < "/dev/r${C}"); diskutil apfs list | grep -v '^$'
+    diskutil apfs unlockVolume "${K}s1" -stdinpassphrase < "$1/$n.mdp"; diskutil mount "${K}s1"; mount_apfs "/dev/${K}s1" "$m"; e=$?; mount | grep "$K"
+    fsck_apfs -n "/dev/r$K" 2>&1 | tail -20; b=$(shasum -a 256 < "/dev/r${C}")
+    if [ $e != 0 ] && ! mount | grep -q "$K"; then dit "$n OK refuse"; else dit "$n ECHEC monte"; rate=1; fi
+    if [ "$a" = "$b" ]; then dit "$n OK rien d'ecrit"; else dit "$n ECHEC volume change"; rate=1; fi
+    hdiutil detach "$D" -force >/dev/null; rm -f "$i"; continue
+  fi
   if [ "$C" ]; then
     K=$(diskutil info -plist "$C" | plutil -extract APFSContainerReference raw - 2>/dev/null); V=${K}s${VOL:-1}
     [ -f "$1/$n.vol" ] && V=${K}s$(cat "$1/$n.vol")

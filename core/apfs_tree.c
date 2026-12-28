@@ -128,6 +128,7 @@ static int cow(struct apfs_ct *c, const struct ap_tree *t, struct path *p)
             if (e) return e;
             memcpy(q->data, n, c->block_size);
             q->key = key_of(t);
+            if (q->key) put32(q->data + 24, le32(q->data + 24) | O_CRYPT);      /* le volume peut etre en cours de chiffrement */
             put64(q->data + 16, c->xid);
             if (virt(t)) e = ap_omap_set(c, t->fs, p->ref[d], block);
             else {
@@ -174,6 +175,25 @@ static int node_new(struct apfs_ct *c, const struct ap_tree *t, const uint8_t *l
 }
 
 static int omap_del(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid);
+
+int ap_node_seal(struct apfs_ct *c, const struct ap_tree *t, uint64_t oid)
+{
+    uint64_t old, block, got, xid;
+    const uint8_t *n;
+    struct ap_page *q;
+    int e = ap_omap_find(c, t->fs, oid, &old, &xid);
+    if (e || ap_page_find(c->w, old)) return e;
+    e = ap_alloc(c, t->fs, 1, 0, 0, &block, &got);
+    if (!e) e = ap_page_new(c, block, 0, &q);
+    if (!e) e = ap_block_key(c, key_of(t), old, T_BTREE, &n);
+    if (e) return e;
+    memcpy(q->data, n, c->block_size);
+    q->key = key_of(t);
+    put32(q->data + 24, le32(q->data + 24) | O_CRYPT);
+    put64(q->data + 16, c->xid);
+    e = ap_omap_set(c, t->fs, oid, block);
+    return e ? e : ap_free(c, t->fs, old, 1);
+}
 
 /* Retire un noeud ; ce qu'un instantane en garde reste. */
 int ap_node_free(struct apfs_ct *c, const struct ap_tree *t, uint64_t ref)

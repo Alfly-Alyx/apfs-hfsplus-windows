@@ -522,7 +522,7 @@ static int map_at(const struct fs_vol *v, const struct fs_map *m, uint64_t off, 
 static const struct xts_key *map_key(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *unit)
 {
     uint64_t disk, run, tweak;
-    if (v->type != FS_APFS || !m->u.a.key || apfs_map_offset(&m->u.a, off, &disk, &run, &tweak) || disk == APFS_HOLE) return NULL;
+    if (v->type != FS_APFS || !m->u.a.key || apfs_map_offset(&m->u.a, off, &disk, &run, &tweak) || disk == APFS_HOLE || tweak == ~0ull) return NULL;      /* ~0 : encore en clair */
     *unit = tweak * (v->block_size / XTS_SECTOR) + off % v->block_size / XTS_SECTOR;
     return m->u.a.key;
 }

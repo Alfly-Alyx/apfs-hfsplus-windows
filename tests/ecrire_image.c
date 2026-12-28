@@ -8,12 +8,15 @@
  * exactement l'etat d'une validation, celle d'avant ou celle en cours.
  * ZONES : zones.h, sur une image de formater_image faite avec les memes.
  * MDP=motdepasse : deverrouille d'abord le volume VOLUME (image d'essai).
+ * CONVERTIR=motdepasse : volume APFS en clair, chiffre pendant les operations ; apres chaque coupure, le chiffrement est repris jusqu'au
+ * bout. A la fin, aucun morceau de ce qui etait en clair ne doit rester sur le disque.
  * L'image est reecrite a la fin ; IMAGE.coupN pour les coupures (fsck a part).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../core/fs.h"
+#include "../core/apfs_newkey.h"
 
 #include "instantane.h"
 #include "zones.h"
@@ -72,6 +75,7 @@ static struct obj m[MAXO]; static int nobj, plain, presser;      /* PRESSER=1 : 
 static long npress, nunpress, nogain, npfull, ndropped, nmarks;
 static struct fs_vol vol;
 
+static int conv(int steps);
 static uint8_t pat(uint32_t seed, uint64_t i) { return (uint8_t)(presser && (seed & 3) ? 'a' + ((seed >> 3 ^ (uint32_t)(i / 13)) * 2654435761u >> 27 & 11) + i % 3 :
                                                                   presser ? (uint32_t)((i * 0x9E3779B97F4A7C15ull + seed) * 0xD6E8FEB86659FD93ull >> 56) : ((seed * 2654435761u + (uint32_t)(i / 7) * 40503u) >> 11 ^ i)); }
 static uint16_t up(uint16_t c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
@@ -100,10 +104,26 @@ static int mount_(void)
 {
     const char *mdp = getenv("MDP");
     int e = fs_mount(&vol, &ops, NULL, size);
+    if (!mdp && (mdp = getenv("CONVERTIR")) && !e && !fs_locked(&vol, numero)) mdp = NULL;
     if (!e && mdp) e = fs_unlock(&vol, numero, (const uint8_t *)mdp, (uint32_t)strlen(mdp));
     if (!e && nzone && (e = fs_guard_check(&vol, zone, nzone))) DIE("zones de BitLocker decouvertes : %d", e);
     return e;
 }
+/* Chiffrement d'un volume existant. trace : empreintes des blocs de 512 octets des fichiers en clair au depart, supprimes compris. */
+static uint64_t *trace; static size_t ntrace, ctrace; static long nstep;
+static uint64_t mark_of(const uint8_t *b) { uint64_t h = 14695981039346656037ull; int i, z = 0; for (i = 0; i < 512; i++) { h = (h ^ b[i]) * 1099511628211ull; z |= b[i]; } return z ? h | 1 : 0; }
+static int by(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+static void keep_trace(const uint8_t *b)
+{ uint64_t h = mark_of(b); if (!h) return; if (ntrace == ctrace) { ctrace = ctrace ? ctrace * 2 : 4096; trace = realloc(trace, ctrace * 8); } trace[ntrace++] = h; }
+static long left_clear(void)
+{ long n = 0; uint64_t o; for (o = 0; o < size; o += 512) { uint64_t h = mark_of(disk + o); if (h && bsearch(&h, trace, ntrace, 8, by)) n++; } return n; }
+static int conv(int steps)
+{
+    int e = 0, done = 0;
+    while (!e && !done && steps--) { e = apfs_convert_step(&vol.u.a, &vol.u.a.fs[numero - 1], &done); nstep++; }
+    return e ? e : done;
+}
+
 /* Le fichier qui tient les zones ne se laisse ni changer, ni remplacer, ni oublier. */
 static void tenir(void)
 {
@@ -472,6 +492,24 @@ int main(int c, char **v)
     if (getenv("MORCEAUX") && !presser) reunite();
     for (i = 0; i < ops_n; i++) {
         long before = nflush;
+        if (getenv("CONVERTIR") && i == ops_n / 4) {
+            struct apfs_seed g; uint8_t *q = (uint8_t *)&g; size_t k; const char *mdp = getenv("CONVERTIR"); int o;
+            for (k = 0; k < sizeof(g); k++) q[k] = (uint8_t)rnd(256);
+            if ((e = fs_sync(&vol))) DIE("validation %d", e);
+            for (o = 1; o < nobj; o++) if (!m[o].dir) { uint64_t at, z; uint8_t b[512];
+                for (at = 0; at + 512 <= m[o].size; at += 512) { for (z = 0; z < 512; z++) b[z] = pat(m[o].seed, at + z); keep_trace(b); } }
+            qsort(trace, ntrace, 8, by);
+            if (cuts) snap();
+            if ((e = apfs_convert_start(&vol.u.a, &vol.u.a.fs[numero - 1], (const uint8_t *)mdp, (uint32_t)strlen(mdp), &g))) DIE("depart du chiffrement %d", e);
+            if (cuts) snap();
+            before = nflush;
+        }
+        if (getenv("CONVERTIR") && i > ops_n / 4 && vol.u.a.fs[numero - 1].mixed && rnd(2)) {
+            e = conv(1 + (int)rnd(3));
+            if (e < 0 && e != HFSP_E_NOSPACE) DIE("chiffrement %d", e);
+            if (cuts && nflush != before) snap();
+            before = nflush;
+        }
         if (getenv("INSTANTANES") && i && !(i % (ops_n / (atoi(getenv("INSTANTANES")) + 1) + 1))) {
             char nom[20]; snprintf(nom, sizeof(nom), "photo%d", nphoto);
             e = instantane(&vol.u.a, &vol.u.a.fs[0], nom);
@@ -498,6 +536,15 @@ int main(int c, char **v)
     if (oom) printf("%d operations annulees faute de memoire\n", oom);
     if ((e = compare(&vol, m, nobj, 1))) DIE("%d ecarts en fin", e);
     if (presser) printf("%ld compressions, %ld decompressions, %ld sans gain, %ld abandonnees, %ld faute de place, %ld marques\n", npress, nunpress, nogain, ndropped, npfull, nmarks);
+    if (getenv("CONVERTIR")) {
+        long early = nstep; int done = conv(1 << 24);
+        if (done != 1) DIE("fin du chiffrement %d", done);
+        if ((e = compare(&vol, m, nobj, 1))) DIE("%d ecarts apres chiffrement", e);
+        printf("chiffre en %ld etapes, dont %ld entre les operations ; reste en clair : %ld\n", nstep, early, left_clear());
+        if (left_clear()) DIE("reste en clair");
+        if ((e = fs_sync(&vol))) DIE("validation %d", e);
+        if (cuts) snap();
+    }
     if (ngather) printf("%ld rassemblements, %ld utiles, %ld faute de place\n", ngather, nmoved, nfull);
     if (getenv("TRIM")) {
         uint64_t all, was = ntrim;
@@ -522,7 +569,7 @@ int main(int c, char **v)
     }
     /* coupures */
     logging = 0;
-    { int bad = 0; long k; uint8_t *full = disk; disk = malloc(size);
+    { int bad = 0, resumed = 0, good = 0; long k; uint8_t *full = disk; disk = malloc(size);
       for (k = 0; k < cuts; k++) {
         size_t at = rnd((uint32_t)nw + 1), fl_ = at, j; int s, ok = 0; uint32_t mode = rnd(3);
         while (fl_ && wl[fl_ - 1].len) fl_--;
@@ -539,14 +586,19 @@ int main(int c, char **v)
             if (r && (e = fs_rw_begin(&vol, sec, 134435288000000000ull, 3600))) { fprintf(stderr, "reprise %d\n", e); ok = 0; break; }
             if (r && presser && !freed()) { fprintf(stderr, "des blocs attendent encore\n"); ok = 0; break; }
             for (q = s; q < nsn && q <= s + 3; q++) if (!compare(&vol, sn[q].o, sn[q].n, 0) && partial <= 1) { w = q; break; }
-            ok = w >= 0; if (!ok) break; } }
+            ok = w >= 0; good = w; if (!ok) break; } }
         if (!ok) { bad++; fprintf(stderr, "coupure %ld a %zu/%zu (validation %d) : etat inattendu\n", k, at, nw, s); for (int q = s; q < nsn && q <= s + 3; q++) { fprintf(stderr, "etat %d, acquis a %zu :\n", q, sn[q].at); compare(&vol, sn[q].o, sn[q].n, 1); } }
+        if (ok && vol.type == FS_APFS && vol.u.a.fs[numero - 1].mixed) {
+            e = conv(1 << 24); resumed++;
+            if (e != 1 || compare(&vol, sn[good].o, sn[good].n, 0) || partial > 1 || left_clear()) { bad++; fprintf(stderr, "coupure %ld a %zu : reprise du chiffrement %d, reste en clair %ld\n", k, at, e, left_clear()); compare(&vol, sn[good].o, sn[good].n, 1); }
+        }
         if ((e = fs_rw_end(&vol))) { bad++; fprintf(stderr, "fermeture %d\n", e); }
         fs_unmount(&vol);
         if (k < 12) { snprintf(p, sizeof(p), "%s.coup%ld", v[1], k); f = fopen(p, "wb"); fwrite(disk, 1, size, f); fclose(f); }
         if (bad > 5) break;
       }
       if (cuts) printf("%ld coupures, %d mauvaises\n", k, bad);
+      if (resumed) printf("chiffrement repris %d fois\n", resumed);
       free(full); if (bad) return 1; }
     return 0;
 }

@@ -213,7 +213,8 @@ int ap_block_key(struct apfs_ct *c, const struct xts_key *key, uint64_t block, u
     if (!s->data && !(s->data = c->ops->alloc(c->ctx, c->block_size))) return HFSP_E_NOMEM;
     e = c->ops->read(c->ctx, block * c->block_size, s->data, c->block_size);
     if (e) return e;
-    if (key) xts_decrypt(key, block * (c->block_size / XTS_SECTOR), s->data, c->block_size);
+    /* Chiffrement en cours : un noeud encore en clair se reconnait a sa somme de controle. */
+    if (key && !(c->mixed && checksum_ok(s->data, c->block_size))) xts_decrypt(key, block * (c->block_size / XTS_SECTOR), s->data, c->block_size);
     if (!checksum_ok(s->data, c->block_size)) return HFSP_E_CORRUPT;
     s->block = block;
 found:
@@ -356,7 +357,7 @@ int ap_omap_find(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid, uint64_t *b
             uint32_t flags = le32(r.v);
             if (le64(r.k) != oid || (flags & 1)) return HFSP_E_NOTFOUND;    /* 1 : supprime */
             if (flags & 8) return HFSP_E_UNSUPPORTED;                       /* sans en-tete, volume scelle */
-            if (!(flags & 4) != !(f && f->key)) return HFSP_E_UNSUPPORTED;  /* 4 : chiffre */
+            if (!(flags & 4) != !(f && f->key) && !(f && f->mixed)) return HFSP_E_UNSUPPORTED;  /* 4 : chiffre */
             if (le32(r.v + 4) != c->block_size) return HFSP_E_CORRUPT;
             *block = le64(r.v + 8);
             if (xid) *xid = le64(r.k + 8);
@@ -721,7 +722,7 @@ static int map_add(struct apfs_ct *c, struct apfs_map *m, uint64_t off, uint64_t
 {
     struct apfs_run *r = m->nruns ? &m->runs[m->nruns - 1] : NULL;
     if (r && (disk == APFS_HOLE ? r->disk == APFS_HOLE : r->disk != APFS_HOLE && r->disk + r->len == disk &&
-                                                         r->tweak + r->len / c->block_size == tweak)) {
+                                                         (tweak == CLEAR ? r->tweak == CLEAR : r->tweak != CLEAR && r->tweak + r->len / c->block_size == tweak))) {
         r->len += len;
         return HFSP_OK;
     }
@@ -767,7 +768,7 @@ int apfs_map_file(struct apfs_ct *c, struct apfs_fs *f, const struct apfs_info *
         if (!len || len % c->block_size || k.num % c->block_size || k.num < at || k.num >> 56 ||
             (block && (block >= c->blocks || len / c->block_size > c->blocks - block))) { e = HFSP_E_CORRUPT; break; }
         if (k.num > at) e = map_add(c, m, at, APFS_HOLE, k.num - at, 0);
-        if (!e) e = map_add(c, m, k.num, block ? block * c->block_size : APFS_HOLE, len, f->key && block ? le64(r.v + 16) : block);
+        if (!e) e = map_add(c, m, k.num, block ? block * c->block_size : APFS_HOLE, len, !f->key || !block ? block : f->mixed && !(le64(r.v) & EXT_TWEAK) ? CLEAR : le64(r.v + 16));
         at = k.num + len;
         if (e) break;
     }
@@ -788,7 +789,7 @@ int apfs_map_offset(const struct apfs_map *m, uint64_t off, uint64_t *disk, uint
         else {
             *disk = r->disk == APFS_HOLE ? APFS_HOLE : r->disk + (off - r->off);
             *run = r->len - (off - r->off);
-            *tweak = r->tweak + (off - r->off) / m->block_size;
+            *tweak = r->tweak == CLEAR ? CLEAR : r->tweak + (off - r->off) / m->block_size;
             return HFSP_OK;
         }
     }
@@ -838,6 +839,8 @@ int ap_fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid)
     /* Scelle, chiffrement ou restauration en cours : contenu non lisible par ce moteur.
      * Connus et sans effet sur la lecture : casse, normalisation, instantanes sans donnees,
      * drapeau de preallocation, chiffrement commence puis fini apres coup (4). */
+    f->mixed = (incompat & FS_MIXED) != 0;
+    if (f->mixed) { incompat &= ~FS_MIXED; c->mixed = 1; }
     if ((incompat & ~0x8full) || le64(b + 160) || le64(b + 968)) return HFSP_E_UNSUPPORTED;
     if (le32(b + 116) & 0xc0000000u) return HFSP_E_UNSUPPORTED;     /* arbre non virtuel */
     if (!(le64(b + 264) & 1)) {
@@ -1039,7 +1042,7 @@ void apfs_unmount(struct apfs_ct *c)
     ap_close(c);
     for (i = 0; i < APFS_CACHE_NODES; i++)
         if (c->cache[i].data) { c->ops->free(c->ctx, c->cache[i].data); c->cache[i].data = NULL; c->cache[i].block = 0; }
-    for (i = 0; c->fs && i < c->nfs; i++) { ap_key_drop(c, &c->fs[i]); if (c->fs[i].map) c->ops->free(c->ctx, c->fs[i].map); }
+    for (i = 0; c->fs && i < c->nfs; i++) { ap_key_drop(c, &c->fs[i]); apfs_convert_drop(c, &c->fs[i]); if (c->fs[i].map) c->ops->free(c->ctx, c->fs[i].map); }
     if (c->map) { c->ops->free(c->ctx, c->map); c->map = NULL; }
     if (c->fs) { c->ops->free(c->ctx, c->fs); c->fs = NULL; }
     if (c->sb) { c->ops->free(c->ctx, c->sb); c->sb = NULL; }

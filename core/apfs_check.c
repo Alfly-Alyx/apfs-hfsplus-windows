@@ -350,7 +350,7 @@ static int omap_leaf(struct ck *k, struct vol *v, const struct ap_rec *r, const 
     uint32_t *n = v ? &v->no : &k->nfso, *cap = v ? &v->capo : &k->capfso;
     int e;
     (void)xid;
-    if (v && !v->f->ro && ((le32(r->v) & (v->f->snap ? ~1u : ~0u)) != (v->f->key ? OBJ_CRYPT : 0u) || le32(r->v + 4) != k->c.block_size)) { v->oddmap = 1; return HFSP_OK; }
+    if (v && !v->f->ro && ((le32(r->v) & (v->f->snap ? ~1u : v->f->mixed ? ~OBJ_CRYPT : ~0u)) != (v->f->key && !v->f->mixed ? OBJ_CRYPT : 0u) || le32(r->v + 4) != k->c.block_size)) { v->oddmap = 1; return HFSP_OK; }
     if (le32(r->v) & 1) {
         if (!v || !v->f->snap) return HFSP_OK;
         o.dead = o.seen = 1;

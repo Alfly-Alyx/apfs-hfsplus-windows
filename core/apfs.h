@@ -44,6 +44,8 @@ struct apfs_fs {
     uint8_t tidy;               /* rien n'attend d'etre rendu */
     uint8_t strange;            /* utilise une fonction inconnue ici : jamais modifie, ni annonce abime, ni repare */
     struct xts_key *key;        /* volume chiffre et deverrouille */
+    uint8_t mixed;              /* chiffrement en cours : une partie est encore en clair (apfs_convert_step) */
+    struct apfs_conv *conv;
     struct apfs_where *map;     /* verification seulement */
     uint32_t nmap;
     uint64_t snaps;             /* arbre des instantanes */
@@ -63,6 +65,7 @@ struct apfs_ct {
     uint8_t uuid[16];
     uint8_t older;              /* le point de controle le plus recent etait illisible */
     uint8_t strange;            /* comme dans apfs_fs, pour tout le conteneur */
+    uint8_t mixed;              /* un volume au moins est en cours de chiffrement */
     struct apfs_fs *fs;
     struct apfs_slot cache[APFS_CACHE_NODES];
     uint32_t *norm;             /* 2 noms normalises */
@@ -123,6 +126,11 @@ int  apfs_unlock(struct apfs_ct *c, struct apfs_fs *f, const uint8_t *pass, uint
  * HFSP_E_UNSUPPORTED : la cle ne depend d'aucun mot de passe. */
 int  apfs_find_key(struct apfs_ct *c, const struct apfs_fs *f, const uint8_t *pass, uint32_t plen, uint8_t key[32]);
 int  apfs_set_key(struct apfs_ct *c, struct apfs_fs *f, const uint8_t key[32]);
+/* Chiffre un volume qui a deja un contenu, par petites operations entre lesquelles il sert normalement. Chaque morceau est recopie chiffre
+ * ailleurs, puis remplace l'ancien dans une meme transaction : apres une coupure, on reprend simplement. Le depart est dans
+ * apfs_newkey.h. *done : fini ; done et total comptent des blocs. HFSP_E_NOSPACE : pas assez de place pour continuer, rien de perdu. */
+int  apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, int *done);
+void apfs_convert_drop(struct apfs_ct *c, struct apfs_fs *f);
 /* Indice laisse par le proprietaire, en UTF-8. HFSP_E_NOTFOUND : aucun. */
 int  apfs_hint(struct apfs_ct *c, const struct apfs_fs *f, uint8_t *out, uint32_t max, uint32_t *len);
 

@@ -600,6 +600,8 @@ static int commit_volume(struct apfs_ct *c, struct apfs_fs *f)
     put64(b + 224, f->s.alloced); put64(b + 232, f->s.freed);
     put64(b + 256, (uint64_t)w->now);
     if (f->key) put64(b + 264, (le64(b + 264) & ~1ull) | 8);       /* deja ainsi, sauf quand le formatage vient de chiffrer le volume */
+    /* 4 : chiffre apres coup, comme le note macOS. */
+    if (f->mixed) put64(b + 56, le64(b + 56) | FS_MIXED | 4); else put64(b + 56, le64(b + 56) & ~FS_MIXED);
     if (memcmp(b + 320, name, sizeof(name))) {
         memmove(b + 320 + 48, b + 320, 7 * 48);
         memset(b + 320, 0, 48);
@@ -808,6 +810,39 @@ static void trim_freed(struct apfs_ct *c)
     }
     trim_add(c, s, &n, 0, 0);
     w->trim.n = 0;
+}
+
+/* Une erreur ici ne perd rien. */
+static void zero(struct apfs_ct *c, uint64_t start, uint64_t len)
+{
+    uint32_t n = 64;
+    uint8_t *b = len ? c->ops->alloc(c->ctx, (size_t)n * c->block_size) : NULL;
+    if (!b) return;
+    memset(b, 0, (size_t)n * c->block_size);
+    for (; len; start += n, len -= n) {
+        if (n > len) n = (uint32_t)len;
+        if (c->ops->write(c->ctx, start * c->block_size, b, n * c->block_size)) break;
+    }
+    c->ops->free(c->ctx, b);
+}
+
+int ap_wipe_free(struct apfs_ct *c, uint32_t *chunk)
+{
+    struct apfs_w *w = c->w;
+    uint32_t j, from = 0;
+    struct ap_chunk *k;
+    int e = ap_commit(c);
+    if (e) return e;
+    if (*chunk >= w->nchunks) { *chunk = ~0u; return HFSP_OK; }
+    k = &w->chunk[*chunk];
+    e = k->free ? ap_chunk_load(c, k) : HFSP_OK;
+    for (j = 0; !e && k->free && j <= k->count; j++) {
+        if (j < k->count && !bit(k, j)) continue;
+        if (j > from) zero(c, (uint64_t)*chunk * w->bpc + from, j - from);
+        from = j + 1;
+    }
+    ++*chunk;
+    return e;
 }
 
 int apfs_trim(struct apfs_ct *c, uint64_t *bytes)
@@ -1109,7 +1144,7 @@ static int volume_check(struct apfs_ct *c, struct apfs_fs *f)
     if (e) return e;
     f->quota = le64(b + 80); f->held = le64(b + 72);
     f->prealloc = (le64(b + 56) & 0x80) != 0;
-    if (f->strange || (le64(b + 56) & ~0x8full)) return HFSP_E_READONLY;
+    if (f->strange || (le64(b + 56) & ~(0x8full | FS_MIXED))) return HFSP_E_READONLY;
     if ((le32(b + 116) & 0xffff) != T_BTREE || (le32(b + 120) & 0xffffffffu) != (O_PHYSICAL | T_BTREE)) return HFSP_E_READONLY;
     ext = f->s.ext; snaps = f->nsnap; bare = (le64(b + 56) & 2) != 0;
     e = ap_block(c, f->s.omap_obj, T_OMAP, &b);

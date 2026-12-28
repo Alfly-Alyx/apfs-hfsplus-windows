@@ -269,14 +269,15 @@ static int phys_refs(struct apfs_ct *c, struct apfs_fs *f, uint64_t start, uint6
 
 /* ---- plages d'un flux ----------------------------------------------------- */
 
-/* octets, octets, bloc (0 : trou). crypto : volume chiffre, position avec laquelle le premier bloc est chiffre ; les suivants se suivent. */
+/* octets, octets, bloc (0 : trou). volume chiffre : crypto vaut CLEAR, ou la position avec laquelle le premier bloc est chiffre ; les suivants se suivent. */
 struct ext { uint64_t off, len, phys, crypto; };
-static uint64_t crypto_at(const struct apfs_fs *f, const struct ext *x, uint64_t blocks) { return f->key && x->phys ? x->crypto + blocks : x->crypto; }
+static uint64_t crypto_at(const struct apfs_fs *f, const struct ext *x, uint64_t blocks) { return f->key && x->phys && x->crypto != CLEAR ? x->crypto + blocks : x->crypto; }
 
-static int ext_read(struct apfs_ct *c, const struct ap_rec *r, const struct ap_key *k, struct ext *x)
+static int ext_read(struct apfs_ct *c, const struct apfs_fs *f, const struct ap_rec *r, const struct ap_key *k, struct ext *x)
 {
     if (r->vlen < 24) return HFSP_E_CORRUPT;
     x->off = k->num; x->len = le64(r->v) & LEN_MASK; x->phys = le64(r->v + 8); x->crypto = le64(r->v + 16);
+    if (f->mixed && x->phys && !(le64(r->v) & EXT_TWEAK)) x->crypto = CLEAR;
     if (!x->len || x->len % c->block_size || x->off % c->block_size || x->off >> 56 ||
         (x->phys && (x->phys >= c->blocks || x->len / c->block_size > c->blocks - x->phys))) return HFSP_E_CORRUPT;
     return HFSP_OK;
@@ -290,7 +291,7 @@ static int ext_le(struct apfs_ct *c, struct apfs_fs *f, uint64_t stream, uint64_
     struct ap_rec r;
     int e = ap_last_le(c, &t, &want, &r, &k);
     if (!e && (k.id != stream || k.type != K_EXTENT)) e = HFSP_E_NOTFOUND;
-    return e ? e : ext_read(c, &r, &k, x);
+    return e ? e : ext_read(c, f, &r, &k, x);
 }
 
 static int ext_ge(struct apfs_ct *c, struct apfs_fs *f, uint64_t stream, uint64_t off, struct ext *x)
@@ -298,7 +299,7 @@ static int ext_ge(struct apfs_ct *c, struct apfs_fs *f, uint64_t stream, uint64_
     struct ap_key want = { stream, off, NULL, K_EXTENT }, k;
     struct ap_rec r;
     int e = first_ge(c, f, &want, &r, &k);
-    return e ? e : ext_read(c, &r, &k, x);
+    return e ? e : ext_read(c, f, &r, &k, x);
 }
 
 /* size : taille du flux, dont depend le drapeau des plages reservees d'avance. */
@@ -306,8 +307,8 @@ static int ext_put(struct apfs_ct *c, struct apfs_fs *f, uint64_t stream, uint64
 {
     struct ap_tree t = ap_cat(f);
     uint8_t k[16], v[24];
-    put64(v, x->len | (f->prealloc && x->off >= size ? EXT_AHEAD : 0) | (f->key && x->phys ? EXT_TWEAK : 0));
-    put64(v + 8, x->phys); put64(v + 16, x->crypto);
+    put64(v, x->len | (f->prealloc && x->off >= size ? EXT_AHEAD : 0) | (f->key && x->phys && x->crypto != CLEAR ? EXT_TWEAK : 0));
+    put64(v + 8, x->phys); put64(v + 16, x->crypto == CLEAR ? 0 : x->crypto);
     return ap_put(c, &t, k, key16(k, stream, K_EXTENT, x->off), v, 24);
 }
 
@@ -625,7 +626,7 @@ static int do_own(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t *a
             else memset(buf, 0, k * bs);
             if (!e && f->key) {         /* chaque bloc est chiffre pour sa place */
                 uint32_t per = bs / XTS_SECTOR;
-                if (p.phys) xts_decrypt(f->key, (p.crypto + skip / bs + i) * per, buf, k * bs);
+                if (p.phys && p.crypto != CLEAR) xts_decrypt(f->key, (p.crypto + skip / bs + i) * per, buf, k * bs);
                 xts_encrypt(f->key, (a.crypto + i) * per, buf, k * bs);
             }
             if (!e) e = c->ops->write(c->ctx, (a.phys + i) * bs, buf, k * bs);
@@ -1511,4 +1512,331 @@ int apfs_set_label(struct apfs_ct *c, struct apfs_fs *f, const uint16_t *name, u
         c->w->dirty = 1;
     }
     return ap_end(c, e);
+}
+
+/* ---- chiffrement d'un volume qui a deja un contenu --------------------------- */
+
+#define CONV_BLOCKS 256u        /* copies par operation */
+#define CONV_COPY   64u
+#define CONV_SCAN   2000u       /* enregistrements lus par operation */
+#define CONV_WORK   32u         /* modifications par operation */
+#define CONV_KEY    300u
+#define CONV_MOVED  (1u << 20)  /* au plus : au-dela, des blocs partages sont copies plusieurs fois */
+
+enum { CONV_FILES, CONV_NODES, CONV_CHECK, CONV_SETTLE, CONV_WIPE, CONV_END };
+
+/* Blocs partages par des clones, deja recopies chiffres : les autres clones y sont ramenes. */
+struct moved { uint64_t start, len, to; };
+struct apfs_conv {
+    uint8_t phase, self, commits;       /* self : dans le flux en cours, un bloc peut servir deux fois */
+    uint32_t klen, chunk, n, cap, npend;
+    uint64_t stream, oid, hint;
+    uint64_t done, total;
+    struct moved *m, pend[CONV_WORK];
+    uint8_t key[CONV_KEY];              /* reprendre a cet enregistrement */
+};
+
+void apfs_convert_drop(struct apfs_ct *c, struct apfs_fs *f)
+{
+    if (!f->conv) return;
+    if (f->conv->m) c->ops->free(c->ctx, f->conv->m);
+    c->ops->free(c->ctx, f->conv);
+    f->conv = NULL;
+}
+
+/* Rend 1 et la copie de start si elle existe. *len : longueur de meme reponse. */
+static int moved_find(const struct apfs_conv *v, uint64_t start, uint64_t *len, uint64_t *to)
+{
+    uint32_t lo = 0, hi = v->n, i;
+    int hit = 0;
+    while (lo < hi) { uint32_t mid = (lo + hi) / 2; if (v->m[mid].start + v->m[mid].len <= start) lo = mid + 1; else hi = mid; }
+    for (i = 0; i <= v->npend; i++) {
+        const struct moved *m = i < v->npend ? &v->pend[i] : lo < v->n ? &v->m[lo] : NULL;
+        if (!m || m->start + m->len <= start) continue;
+        if (m->start > start) { if (m->start - start < *len) *len = m->start - start; continue; }
+        if (m->start + m->len - start < *len) *len = m->start + m->len - start;
+        *to = m->to + (start - m->start);
+        hit = 1;
+        break;
+    }
+    return hit;
+}
+
+static void moved_keep(struct apfs_ct *c, struct apfs_conv *v)
+{
+    uint32_t i, at;
+    for (i = 0; i < v->npend; i++) {
+        const struct moved p = v->pend[i];
+        for (at = v->n; at && v->m[at - 1].start > p.start; at--) {}
+        if (at && v->m[at - 1].start + v->m[at - 1].len == p.start && v->m[at - 1].to + v->m[at - 1].len == p.to) { v->m[at - 1].len += p.len; continue; }
+        if (v->n == v->cap) {
+            uint32_t cap = v->cap ? v->cap * 2 : 256;
+            struct moved *m = cap > CONV_MOVED ? NULL : c->ops->alloc(c->ctx, cap * sizeof(*m));
+            if (!m) continue;
+            if (v->m) { memcpy(m, v->m, v->n * sizeof(*m)); c->ops->free(c->ctx, v->m); }
+            v->m = m; v->cap = cap;
+        }
+        memmove(&v->m[at + 1], &v->m[at], (v->n - at) * sizeof(*v->m));
+        v->m[at] = p; v->n++;
+    }
+    v->npend = 0;
+}
+
+/* Un clone a pu changer depuis la copie : la copie ne sert que si son contenu est le meme. */
+static int same(struct apfs_ct *c, struct apfs_fs *f, uint64_t clear, uint64_t to, uint64_t n, uint8_t *buf, int *yes)
+{
+    uint32_t bs = c->block_size, k;
+    struct phys u;
+    uint64_t at, i;
+    *yes = 0;
+    for (at = to; at < to + n; at = u.start + u.len) {
+        int e = phys_find(c, f, at, &u);
+        if (e == HFSP_E_NOTFOUND || (!e && u.owner == NOBODY)) return HFSP_OK;
+        if (e) return e;
+    }
+    for (i = 0; i < n; i += k) {
+        int e;
+        k = n - i < CONV_COPY / 2 ? (uint32_t)(n - i) : CONV_COPY / 2;
+        e = c->ops->read(c->ctx, (clear + i) * bs, buf, k * bs);
+        if (!e) e = c->ops->read(c->ctx, (to + i) * bs, buf + k * bs, k * bs);
+        if (e) return e;
+        xts_decrypt(f->key, (to + i) * (bs / XTS_SECTOR), buf + k * bs, k * bs);
+        if (memcmp(buf, buf + k * bs, k * bs)) return HFSP_OK;
+    }
+    *yes = 1;
+    return HFSP_OK;
+}
+
+static int conv_extent(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v, uint64_t stream, struct ext x, int ahead, uint32_t *left)
+{
+    uint32_t bs = c->block_size, k;
+    uint64_t run = x.len / bs, to = 0, i, size = ahead ? 0 : ~0ull;
+    struct phys u;
+    struct ext a, rest;
+    uint8_t *buf;
+    int e, twice = 0, shared, have = 0;
+    if (v->stream != stream) {          /* un fichier ordinaire, jamais clone, n'a pas deux fois le meme bloc */
+        struct ap_ino n = { 0, 0, c->w->ino };
+        e = ino_load(c, f, stream, &n);
+        if (e && e != HFSP_E_NOTFOUND) return e;
+        v->self = e || le64(n.v + IN_STREAM) != stream || (le64(n.v + IN_FLAGS) & (I_CLONED | I_EVER_CLONED));
+        v->stream = stream;
+    }
+    e = phys_find(c, f, x.phys, &u);
+    if (e) return e == HFSP_E_NOTFOUND ? HFSP_E_CORRUPT : e;
+    if (u.owner == NOBODY) return HFSP_E_UNSUPPORTED;
+    if (u.start + u.len - x.phys < run) run = u.start + u.len - x.phys;
+    if (run > *left) run = *left;
+    if (v->self) e = ext_twice(c, f, stream, x.off, x.phys, run, &run, &twice);
+    if (e) return e;
+    shared = u.refs > 1 || twice;
+    buf = c->ops->alloc(c->ctx, CONV_COPY * bs);
+    if (!buf) return HFSP_E_NOMEM;
+    if (moved_find(v, x.phys, &run, &to)) e = same(c, f, x.phys, to, run, buf, &have);
+    if (!e && have) {
+        e = ext_twice(c, f, stream, ~0ull, to, run, &run, &twice);
+        if (!e && !twice) e = phys_refs(c, f, to, run, 1);
+    } else if (!e) {
+        e = ap_alloc(c, f, run, 1, v->hint, &to, &run);
+        for (i = 0; i < run && !e; i += k) {
+            k = run - i < CONV_COPY ? (uint32_t)(run - i) : CONV_COPY;
+            e = c->ops->read(c->ctx, (x.phys + i) * bs, buf, k * bs);
+            if (e) break;
+            xts_encrypt(f->key, (to + i) * (bs / XTS_SECTOR), buf, k * bs);
+            e = c->ops->write(c->ctx, (to + i) * bs, buf, k * bs);
+        }
+        if (!e) e = phys_new(c, f, to, run, stream);
+        if (!e && shared && v->npend < CONV_WORK) { struct moved m = { x.phys, run, to }; v->pend[v->npend++] = m; }
+        v->hint = to + run;
+    }
+    c->ops->free(c->ctx, buf);
+    if (!e) e = ext_release(c, f, stream, x.off, x.phys, run, v->self);
+    if (!e) e = ext_del(c, f, stream, x.off);
+    a.off = x.off; a.len = run * bs; a.phys = a.crypto = to;
+    rest.off = a.off + a.len; rest.len = x.len - a.len; rest.phys = x.phys + run; rest.crypto = CLEAR;
+    if (!e && rest.len) e = ext_put(c, f, stream, size, &rest);
+    if (!e) e = ahead ? ext_put(c, f, stream, size, &a) : ext_join(c, f, stream, size, &a);
+    *left -= run < *left ? (uint32_t)run : *left;
+    v->done += run;
+    return e;
+}
+
+/* Un enregistrement du catalogue : 0 rien a faire, 1 fait, negatif : erreur. look : ne rien faire, dire seulement s'il y a a faire. */
+static int conv_record(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v, const struct ap_rec *r, const struct ap_key *k, int look, uint32_t *left)
+{
+    struct ap_tree t = ap_cat(f);
+    uint32_t at, sz;
+    int e;
+    if (k->type == K_EXTENT) {
+        struct ext x;
+        int ahead = (le64(r->v) & EXT_AHEAD) != 0;
+        e = ext_read(c, f, r, k, &x);
+        if (e || !x.phys || x.crypto != CLEAR) return e;
+        if (look) return 1;
+        e = conv_extent(c, f, v, k->id, x, ahead, left);
+        return e ? e : 1;
+    }
+    if (k->type != K_INODE && k->type != K_XATTR) return 0;
+    if (r->vlen > AP_INO_MAX || r->klen > CONV_KEY) return HFSP_E_UNSUPPORTED;
+    if (k->type == K_INODE) {
+        struct ap_ino n = { k->id, r->vlen, c->w->val };
+        if (r->vlen < IN_FIELDS) return HFSP_E_CORRUPT;
+        memcpy(n.v, r->v, r->vlen);
+        at = ap_field(&n, X_DSTREAM, &sz);
+        if (!at || sz != 40) return 0;
+        at += 16;
+    } else {
+        if (r->vlen != 52 || !(le16(r->v) & 1)) return 0;
+        memcpy(c->w->val, r->v, r->vlen);
+        at = 28;
+    }
+    if (le64(c->w->val + at) == CRYPTO_SOFT) return 0;
+    if (look) return 1;
+    put64(c->w->val + at, CRYPTO_SOFT);
+    memcpy(c->w->key, r->k, r->klen);
+    e = ap_put(c, &t, c->w->key, r->klen, c->w->val, r->vlen);
+    return e ? e : 1;
+}
+
+/* Avance dans le catalogue. *end : arrive au bout. *found : quelque chose restait en clair (look). */
+static int conv_files(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v, int look, int *end, int *found)
+{
+    struct ap_tree t = ap_cat(f);
+    uint32_t left = CONV_BLOCKS, work = 0, seen = 0;
+    int e = HFSP_OK;
+    while (!e && left && work < CONV_WORK && seen < CONV_SCAN) {
+        struct ap_key want = { 0, 0, NULL, 0 }, k;
+        struct ap_pos p;
+        struct ap_rec r;
+        int did = 0;
+        if (v->klen) e = ap_read_key(&t, v->key, v->klen, &want);
+        if (!e) e = ap_seek(c, &t, &want, &p);
+        while (!e && !did && seen++ < CONV_SCAN) {
+            e = ap_get(c, &t, &p, &r, &k);
+            if (e) break;
+            if (r.klen > CONV_KEY) return HFSP_E_UNSUPPORTED;
+            if (seen == CONV_SCAN || k.type == K_INODE || k.type == K_XATTR || k.type == K_EXTENT) {
+                memcpy(v->key, r.k, r.klen); v->klen = r.klen;
+            }
+            did = conv_record(c, f, v, &r, &k, look, &left);
+            if (did < 0) return did;
+            if (did && look) { *found = 1; return HFSP_OK; }
+            if (!did) e = ap_next(c, &t, &p);
+        }
+        work += did > 0;
+    }
+    if (e == HFSP_E_END) { *end = 1; e = HFSP_OK; }
+    return e;
+}
+
+/* De meme dans la table des objets : les noeuds que rien n'a encore reecrits. Une reparation a pu les noter chiffres alors qu'ils ne le
+ * sont pas : c'est leur contenu qui compte. */
+static int node_clear(struct apfs_ct *c, const struct ap_rec *r, uint8_t *buf, int *clear)
+{
+    uint32_t bs = c->block_size;
+    uint64_t block = le64(r->v + 8);
+    int e;
+    *clear = 0;
+    if ((le32(r->v) & 1) || ap_page_find(c->w, block)) return HFSP_OK;      /* supprime, ou pas encore ecrit : il le sera chiffre */
+    if (block >= c->blocks) return HFSP_E_CORRUPT;
+    e = c->ops->read(c->ctx, block * bs, buf, bs);
+    *clear = !e && le64(buf) == ap_checksum(buf, bs);
+    return e;
+}
+static int conv_nodes(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v, int look, int *end, int *found)
+{
+    struct ap_tree t = ap_omap(c, f), cat = ap_cat(f);
+    uint32_t work = 0, seen = 0;
+    int e = HFSP_OK;
+    uint8_t *buf = c->ops->alloc(c->ctx, c->block_size);
+    if (!buf) return HFSP_E_NOMEM;
+    while (!e && work < CONV_WORK && seen < CONV_SCAN) {
+        struct ap_key want = { v->oid, 0, NULL, 0 }, k;
+        struct ap_pos p;
+        struct ap_rec r;
+        uint64_t oid = 0;
+        e = ap_seek(c, &t, &want, &p);
+        while (!e && !oid && seen++ < CONV_SCAN) {
+            int clear;
+            e = ap_get(c, &t, &p, &r, &k);
+            if (e) break;
+            v->oid = k.id;
+            e = node_clear(c, &r, buf, &clear);
+            if (e) break;
+            if (clear || !(le32(r.v) & 5)) oid = k.id;          /* 1 : supprime, 4 : chiffre */
+            else e = ap_next(c, &t, &p);
+        }
+        if (oid && look) { *found = 1; break; }
+        if (oid) { e = ap_node_seal(c, &cat, oid); work++; v->done++; }
+    }
+    c->ops->free(c->ctx, buf);
+    if (e == HFSP_E_END) { *end = 1; e = HFSP_OK; }
+    return e;
+}
+
+static int conv_op(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v, int *end, int *found)
+{
+    struct apfs_conv was = *v;
+    int e = v->phase == CONV_FILES ? conv_files(c, f, v, 0, end, found) : conv_nodes(c, f, v, 0, end, found);
+    if (e) *v = was;
+    return e;
+}
+
+int apfs_convert_step(struct apfs_ct *c, struct apfs_fs *f, int *done)
+{
+    struct apfs_conv *v = f->conv;
+    int e = allowed(c, f), end = 0, found = 0;
+    *done = 0;
+    if (e) return e;
+    if (!f->mixed) { *done = 1; return HFSP_OK; }
+    if (!f->key) return HFSP_E_LOCKED;
+    if (!v) {
+        v = f->conv = c->ops->alloc(c->ctx, sizeof(*v));
+        if (!v) return HFSP_E_NOMEM;
+        memset(v, 0, sizeof(*v));
+        v->total = f->s.used;
+    }
+    switch (v->phase) {
+    case CONV_FILES: case CONV_NODES: {
+        struct apfs_conv was = *v;
+        AP_RUN(c, e, conv_op(c, f, v, &end, &found));
+        if (e) { struct moved *m = v->m; was.m = m; *v = was; return e; }     /* rien n'a ete fait : la liste, elle, n'a pas change */
+        moved_keep(c, v);
+        break;
+    }
+    case CONV_CHECK:                    /* tout est relu avant d'annoncer que c'est fini */
+        if (v->commits) e = conv_nodes(c, f, v, 1, &end, &found);
+        else e = conv_files(c, f, v, 1, &end, &found);
+        if (e) return e;
+        if (found) { v->phase = CONV_FILES; v->klen = 0; v->oid = 0; v->commits = 0; v->stream = 0; return HFSP_OK; }
+        if (end && !v->commits) { v->commits = 1; v->oid = 0; end = 0; }
+        break;
+    case CONV_SETTLE:                   /* les derniers blocs rendus deviennent libres, donc effaces, apres quelques validations */
+        e = ap_begin(c);
+        if (!e) c->w->dirty = 1;
+        e = ap_end(c, e);
+        if (!e) e = ap_commit(c);
+        if (e) return e;
+        end = !c->w->fq[1].n || v->commits++ > 16;
+        break;
+    case CONV_WIPE:                     /* l'espace libre garde les anciens blocs, et des fichiers supprimes bien avant */
+        e = ap_wipe_free(c, &v->chunk);
+        if (e) return e;
+        end = v->chunk == ~0u;
+        break;
+    default: {
+        uint32_t i;
+        e = ap_begin(c);
+        if (!e) { f->mixed = 0; f->dirty = 1; c->w->dirty = 1; }
+        e = ap_end(c, e);
+        if (!e) e = ap_commit(c);
+        if (e) { f->mixed = 1; return e; }
+        for (c->mixed = 0, i = 0; i < c->nfs; i++) c->mixed |= c->fs[i].mixed;
+        apfs_convert_drop(c, f);
+        *done = 1;
+        return HFSP_OK;
+    }
+    }
+    if (end) { v->phase++; v->commits = 0; v->klen = 0; v->oid = 0; }
+    return HFSP_OK;
 }
