@@ -872,8 +872,11 @@ static int do_part(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t w
         if (e && e != HFSP_E_NOTFOUND) return e;
         if (!e) { alloc = p.off + p.len; goal = p.phys + p.len / c->block_size; }
         if (i == RUNS_PER_OP || alloc >= want) break;
-        e = ap_alloc(c, f, (want - alloc) / c->block_size, 1, goal, &a.phys, &got);
+        got = (want - alloc) / c->block_size;
+        if (f->mixed && got > ZERO_BLOCKS) got = ZERO_BLOCKS;
+        e = ap_alloc(c, f, got, 1, goal, &a.phys, &got);
         if (e == HFSP_E_NOSPACE && i) break;
+        if (!e && f->mixed) e = ap_zero(c, a.phys, got);    /* voir do_reserve */
         a.off = alloc; a.len = got * c->block_size;
         a.crypto = f->key ? a.phys : 0;
         if (!e) e = phys_new(c, f, a.phys, got, *stream);
@@ -1524,7 +1527,7 @@ int apfs_set_label(struct apfs_ct *c, struct apfs_fs *f, const uint16_t *name, u
 #define CONV_COPY   64u
 #define CONV_SCAN   2000u       /* enregistrements lus par operation */
 #define CONV_WORK   32u         /* modifications par operation */
-#define CONV_KEY    300u
+#define CONV_KEY    1040u        /* le format permet 1023 octets de nom */
 #define CONV_MOVED  (1u << 20)  /* au plus : au-dela, des blocs partages sont copies plusieurs fois */
 
 enum { CONV_FILES, CONV_NODES, CONV_CHECK, CONV_SETTLE, CONV_WIPE, CONV_END };
@@ -1683,9 +1686,9 @@ static int conv_record(struct apfs_ct *c, struct apfs_fs *f, struct apfs_conv *v
         return e ? e : 1;
     }
     if (k->type != K_INODE && k->type != K_XATTR) return 0;
-    if (r->vlen > AP_INO_MAX || r->klen > CONV_KEY) return HFSP_E_UNSUPPORTED;
     if (k->type == K_INODE) {
         struct ap_ino n = { k->id, r->vlen, c->w->val };
+        if (r->vlen > AP_INO_MAX) return HFSP_E_UNSUPPORTED;
         if (r->vlen < IN_FIELDS) return HFSP_E_CORRUPT;
         memcpy(n.v, r->v, r->vlen);
         at = ap_field(&n, X_DSTREAM, &sz);

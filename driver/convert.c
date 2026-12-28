@@ -25,12 +25,13 @@ static PHFSP_FCB FindStream(PHFSP_VCB Vcb, ULONG Volume, uint64_t Stream)
     return NULL;
 }
 
-/* Un pas. *Stream : voir fs_convert_step. */
-static VOID Step(PHFSP_VCB Vcb, uint64_t *Stream)
+/* Un pas. *Stream : voir fs_convert_step. FALSE : pas maintenant, une compression est en cours. */
+static BOOLEAN Step(PHFSP_VCB Vcb, uint64_t *Stream)
 {
     PHFSP_FCB Fcb;
     ULONG Volume;
     int e = HFSP_OK, Done = 0;
+    BOOLEAN Free = TRUE;
     ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
     Volume = Vcb->Dead || Vcb->Closing || !Vcb->V.writable ? 0 : fs_converting(&Vcb->V);
     if (Volume) {
@@ -40,22 +41,25 @@ static VOID Step(PHFSP_VCB Vcb, uint64_t *Stream)
             ExAcquireResourceExclusiveLite(&Fcb->Paging, TRUE);
         }
         HfspMetaEnter(Vcb);
-        e = fs_convert_step(&Vcb->V, Volume, Stream, &Done);
-        if (Fcb && Fcb->Pack) {         /* ses morceaux ont pu bouger */
+        /* Meta tenu : ni compression ni ouverture d'un fichier compresse ne peut plus commencer avec une ancienne carte. */
+        Free = !Vcb->Pressing && FindStream(Vcb, Volume, *Stream) == Fcb;
+        if (Free) e = fs_convert_step(&Vcb->V, Volume, Stream, &Done);
+        if (Free && Fcb && Fcb->Pack) { /* ses morceaux ont pu bouger */
             struct fs_pack *New = NULL;
             if (!fs_pack_open(&Vcb->V, &Fcb->Info, &New)) { fs_pack_close(&Vcb->V, Fcb->Pack); Fcb->Pack = New; }
             else { fs_pack_close(&Vcb->V, Fcb->Pack); Fcb->Pack = NULL; }       /* lectures refusees, jamais fausses */
         }
         HfspMetaLeave(Vcb);
         if (Fcb) {
-            if (!Fcb->Info.compressed) (VOID)HfspRemap(Fcb);
+            if (Free && !Fcb->Info.compressed) (VOID)HfspRemap(Fcb);
             ExReleaseResourceLite(&Fcb->Paging);
             ExReleaseResourceLite(&Fcb->Main);
         }
-        Vcb->Converting = HfspStatus(e);
+        if (Free) Vcb->Converting = HfspStatus(e);
         if (Done) DbgPrint("apfshfsd : volume chiffre en entier\n");
     }
     ExReleaseResourceLite(&Vcb->Lock);
+    return Free;
 }
 
 /* Un pas a la fois sur chaque volume concerne. Apres une erreur, dont le manque de place, nouvel essai dix secondes plus tard. */
@@ -71,6 +75,7 @@ static VOID NTAPI ConvertThread(PVOID Context)
     for (;;) {
         PLIST_ENTRY l;
         PHFSP_VCB Vcb = NULL;
+        BOOLEAN Free = TRUE;
         FsRtlEnterFileSystem();
         KeQuerySystemTime(&Now);
         ExAcquireResourceExclusiveLite(&Global.Lock, TRUE);
@@ -86,13 +91,13 @@ static VOID NTAPI ConvertThread(PVOID Context)
             if (Vcb != Last) { Stream = 0; Last = Vcb; }
             IoSetTopLevelIrp((PIRP)FSRTL_FSP_TOP_LEVEL_IRP);
             __try {
-                Step(Vcb, &Stream);
+                Free = Step(Vcb, &Stream);
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 Vcb->Converting = GetExceptionCode();
             }
             IoSetTopLevelIrp(NULL);
             KeQuerySystemTime(&Now);
-            Vcb->NextStep = NT_SUCCESS(Vcb->Converting) ? 0 : Now.QuadPart + 100000000ll;
+            Vcb->NextStep = !Free ? Now.QuadPart + 1000000ll : NT_SUCCESS(Vcb->Converting) ? 0 : Now.QuadPart + 100000000ll;
             ExAcquireResourceExclusiveLite(&Global.Lock, TRUE);
             Vcb->Busy--;
             HfspTryDelete(Vcb);

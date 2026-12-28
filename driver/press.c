@@ -75,9 +75,9 @@ static NTSTATUS Settle(PHFSP_FCB Fcb)
     return Status;
 }
 
-/* Compresse le fichier. Aucun verrou tenu. STATUS_USER_MAPPED_FILE : il a change entre temps, ou est projete en ecriture ; il reste
+/* Compresse le fichier. Aucun verrou tenu, Vcb.Pressing compte. STATUS_USER_MAPPED_FILE : il a change entre temps, ou est projete en ecriture ; il reste
  * ordinaire et marque. Behind : par le fil a part, qui cede la place a qui veut le volume. */
-static NTSTATUS Press(PHFSP_FCB Fcb, PIRP Irp, BOOLEAN Behind)
+static NTSTATUS PressFile(PHFSP_FCB Fcb, PIRP Irp, BOOLEAN Behind)
 {
     PHFSP_VCB Vcb = Fcb->Vcb;
     struct fs_press *p = NULL;
@@ -143,6 +143,19 @@ static NTSTATUS Press(PHFSP_FCB Fcb, PIRP Irp, BOOLEAN Behind)
         if (e != HFSP_E_NOMEM && e != HFSP_E_NOSPACE) (VOID)Mark(Fcb, Fcb->Info.marked ? FS_MARK_TRIED : 0);
     }
     ExReleaseResourceLite(&Fcb->Main);
+    return Status;
+}
+
+/* Pressing : le chiffrement d'un volume existant (convert.c) ne deplace rien pendant ce temps, car p garde ses cartes entre deux morceaux. */
+static NTSTATUS Press(PHFSP_FCB Fcb, PIRP Irp, BOOLEAN Behind)
+{
+    NTSTATUS Status;
+    InterlockedIncrement(&Fcb->Vcb->Pressing);
+    __try {
+        Status = PressFile(Fcb, Irp, Behind);
+    } __finally {
+        InterlockedDecrement(&Fcb->Vcb->Pressing);
+    }
     return Status;
 }
 

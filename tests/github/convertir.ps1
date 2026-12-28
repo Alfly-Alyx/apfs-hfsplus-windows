@@ -51,6 +51,10 @@ function Ecrire($f, $n, $graine) { $b = Octets $n $graine; for ($k = 0; $k -lt $
 function Faux { "$($h.Count) $(@($h.Keys | Where-Object { (Hache $_) -ne $h[$_] }).Count)" }
 0..4 | ForEach-Object { New-Item -ItemType Directory "P:\d$_" | Out-Null }
 1..150 | ForEach-Object { Ecrire "P:\d$($_ % 5)\$_.bin" (20000 * $_) $_ }; 1..400 | ForEach-Object { Ecrire "P:\d$($_ % 5)\p$_.txt" (300 + $_) (1000 + $_) }
+1..60 | ForEach-Object { $b = [byte[]]::new(9000 * $_); for ($j = 0; $j -lt $b.Length; $j += 97) { $b[$j] = $j / 97 % 251 }; $f = "P:\d$($_ % 5)\c$_.log"; [IO.File]::WriteAllBytes($f, $b); $h[$f] = Hache $f }
+compact.exe /c /i /q P:\d0\c*.log P:\d1\c*.log P:\d2\c*.log P:\d3\c*.log P:\d4\c*.log | Out-Null
+function Compresses { @(1..60 | Where-Object { ([IO.File]::GetAttributes("P:\d$($_ % 5)\c$_.log")) -band 2048 }).Count }
+Voir 'fichiers compresses avant' { Compresses } 60; $z = [IO.File]::Open('P:\d4\c59.log', 'Open', 'Read', 'ReadWrite'); $null = $z.ReadByte()
 Ecrire 'P:\efface.bin' 8000000 7; $h.Remove('P:\efface.bin'); Remove-Item 'P:\efface.bin'; Write-VolumeCache P
 Voir 'traces en clair avant' { [Conv]::Traces('P:', $marque) -gt 1000 }
 Voir 'mot de passe vide refuse' { [Conv]::Lancer('P:', '') } 87
@@ -64,10 +68,14 @@ while ($k -lt 12) { $k++
     $x.Position = 100000 * $k; $x.Write((Octets 70000 (500 + $k)), 0, 70000); if ($k % 3 -eq 0) { $x.Flush($true) }
     Ecrire "P:\d3\pendant$k.bin" (150000 * $k) (2000 + $k); Remove-Item "P:\d$($k % 5)\$k.bin"; $h.Remove("P:\d$($k % 5)\$k.bin")
     Rename-Item "P:\d$($k % 5)\$($k + 20).bin" "r$k.bin"; $h["P:\d$($k % 5)\r$k.bin"] = $h["P:\d$($k % 5)\$($k + 20).bin"]; $h.Remove("P:\d$($k % 5)\$($k + 20).bin")
+    $f = "P:\d$($k % 5)\n$k.log"; [IO.File]::WriteAllBytes($f, [byte[]]::new(700000 * $k)); compact.exe /c /q $f | Out-Null; $h[$f] = Hache $f      # compression pendant le chiffrement
+    $f = "P:\d$($k % 5)\c$k.log"; compact.exe /u /q $f | Out-Null
     if ($k -in 3, 8) { Note "   $([Conv]::Etat('P:'))" }
 }
 Voir 'lu pendant le chiffrement' { (Faux) -replace '^\d+ ' } 0; Note "   $([Conv]::Etat('P:'))"
-$x.Position = 0; $lu = [byte[]]::new(3000000); $null = $x.Read($lu, 0, 3000000); $x.Close(); $y.Close(); $a.Flush(); $a.Dispose(); $carte.Dispose()
+$x.Position = 0; $lu = [byte[]]::new(3000000); $null = $x.Read($lu, 0, 3000000); $x.Close(); $y.Close(); $z.Position = 0; $lu2 = [byte[]]::new($z.Length); $null = $z.Read($lu2, 0, $lu2.Length); $z.Close()
+Voir 'fichier compresse reste ouvert' { ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($lu2)) -replace '-', '') -eq $h['P:\d4\c59.log'] }
+ $a.Flush(); $a.Dispose(); $carte.Dispose()
 $h['P:\d1\ouvert.bin'] = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($lu)) -replace '-', ''; $h['P:\d2\carte.bin'] = Hache 'P:\d2\carte.bin'
 Voir 'fichier projete en memoire' { $b = [IO.File]::ReadAllBytes('P:\d2\carte.bin'); @(0..970 | Where-Object { [BitConverter]::ToInt32($b, $_ * 4096) -ne $_ + 12 }).Count } 0
 function Etape { Note "   $([Conv]::Etat('P:'))" }
@@ -78,11 +86,45 @@ foreach ($tour in 1..4) {      # debranche en route, plusieurs fois
 }
 Lancer "$Kit\apfshfs-disk.exe" 'P: /C'; Voir 'sain en route' { $script:code } 0
 for ($i = 0; $i -lt 180 -and [Conv]::Etat('P:') -notmatch '^0 '; $i++) { if ($i % 20 -eq 0) { Etape }; Start-Sleep 1 }
-Voir 'fini' { [Conv]::Etat('P:') -match '^0 ' }; Voir 'contenu' { (Faux) -replace '^\d+ ' } 0; Write-VolumeCache P
+Voir 'toujours compresses' { Compresses } 48; Voir 'fini' { [Conv]::Etat('P:') -match '^0 ' }; Voir 'contenu' { (Faux) -replace '^\d+ ' } 0; Write-VolumeCache P
 Voir 'plus aucune trace en clair, fichier supprime compris' { [Conv]::Traces('P:', $marque) } 0
 Lancer "$Kit\apfshfs-disk.exe" 'P: /C'; Voir 'sain a la fin' { $script:code } 0
 Disque 'p' 'detach vdisk' | Out-Null; Disque 'p' 'attach vdisk' | Out-Null; Start-Sleep 2
 Voir 'verrouille apres rebranchement' { [Cle]::Etat('P:') } '1 0'; Voir 'mauvais mot de passe' { [Cle]::Ouvrir('P:\', 'non') -ne 'fait' }; Voir 'ouvert' { [Cle]::Ouvrir('P:\', $m) } 'fait'; Voir 'contenu relu' { (Faux) -replace '^\d+ ' } 0
 Disque 'p' 'detach vdisk' | Out-Null
+
+Note '== disque presque plein'
+@('create vdisk file=C:\essai\q.vhdx maximum=320 type=expandable', 'attach vdisk', 'create partition primary size=300', 'assign letter=Q') | Set-Content C:\essai\d.txt -Encoding ascii
+diskpart /s C:\essai\d.txt | Out-Null; Start-Sleep 1; Voir 'formater' { [Fmt]::Faire($dll, '\??\Q:', 'APFS', 1) } 0; $h = @{}
+$g = 5000; foreach ($taille in 9000000, 400000, 4096) { while ($true) { $g++; $f = "Q:\$g.bin"; try { Ecrire $f $taille $g } catch { $h.Remove($f); Remove-Item $f -Force -ErrorAction SilentlyContinue; break } } }
+Write-VolumeCache Q; Note "   $($h.Count) fichiers, $((Get-PSDrive Q).Free) octets libres"
+$c = [Conv]::Lancer('Q:', $m); Note "   depart : $c, $([Conv]::Etat('Q:'))"
+Voir 'accepte, ou refuse faute de place' { $c -in 0, 112 }
+for ($i = 0; $i -lt 60 -and [Conv]::Etat('Q:') -notmatch '^0 |C000007F'; $i++) { Start-Sleep 1 }; Note "   $([Conv]::Etat('Q:'))"
+Voir 'contenu, faute de place' { (Faux) -replace '^\d+ ' } 0
+Disque 'q' 'detach vdisk' | Out-Null; Disque 'q' 'attach vdisk' | Out-Null; Start-Sleep 2; if ($c -eq 0) { Voir 'ouvert' { [Cle]::Ouvrir('Q:\', $m) } 'fait' }
+Voir 'contenu apres debranchement' { (Faux) -replace '^\d+ ' } 0
+foreach ($f in @($h.Keys | Sort-Object | Select-Object -First 4)) { Voir "supprimer $f" { [IO.File]::Delete($f); Test-Path $f } $false; $h.Remove($f) }; Write-VolumeCache Q
+if ($c) { Voir 'lancer, avec de la place' { [Conv]::Lancer('Q:', $m) } 0 }
+for ($i = 0; $i -lt 120 -and [Conv]::Etat('Q:') -notmatch '^0 '; $i++) { Start-Sleep 1 }
+Voir 'fini' { [Conv]::Etat('Q:') -match '^0 ' }; Voir 'contenu a la fin' { (Faux) -replace '^\d+ ' } 0; Write-VolumeCache Q
+Lancer "$Kit\apfshfs-disk.exe" 'Q: /C'; Voir 'sain' { $script:code } 0; Voir 'aucune trace en clair' { [Conv]::Traces('Q:', $marque) } 0
+Disque 'q' 'detach vdisk' | Out-Null
+
+Note '== disques pour macOS : fini, et arrete en route'
+$mdp = 'essai-seulement'
+foreach ($i in 1, 2) {
+    @("create vdisk file=C:\essai\mac$i.vhdx maximum=62 type=expandable", 'attach vdisk', 'create partition primary size=60', 'assign letter=T') | Set-Content C:\essai\d.txt -Encoding ascii
+    diskpart /s C:\essai\d.txt | Out-Null; Start-Sleep 1; [Fmt]::Faire($dll, '\??\T:', 'APFS', 1) | Out-Null; New-Item -ItemType Directory 'T:\d' | Out-Null
+    foreach ($t in 0, 1, 4096, 70000, 1000000, 3000001) { [IO.File]::WriteAllBytes("T:\d\$t.bin", (Octets $t ($t + 1))) }
+    foreach ($t in 3000, 200000, 5000000) { [IO.File]::WriteAllBytes("T:\d\z$t.log", [byte[]]::new($t)); compact.exe /c /q "T:\d\z$t.log" | Out-Null }
+    Get-ChildItem 'T:\d' -File | Sort-Object Name | ForEach-Object { "$((Hache $_.FullName).ToLower())  ./d/$($_.Name)" } | Set-Content "C:\essai\mac$i.txt" -Encoding ascii
+    Write-VolumeCache T; Voir "mac$i lance" { [Conv]::Lancer('T:', $mdp) } 0
+    if ($i -eq 1) { for ($k = 0; $k -lt 60 -and [Conv]::Etat('T:') -notmatch '^0 '; $k++) { Start-Sleep 1 }; Voir 'mac1 fini' { [Conv]::Etat('T:') -match '^0 ' }; Lancer "$Kit\apfshfs-disk.exe" 'T: /C'; Voir 'mac1 sain' { $script:code } 0 } else { Note "   $([Conv]::Etat('T:'))" }
+    Disque "mac$i" 'detach vdisk' | Out-Null
+}
+Note "ecrans bleus : $(@(Get-ChildItem C:\Windows\MEMORY.DMP, C:\Windows\Minidump -ErrorAction SilentlyContinue).Count)"
+Set-Location C:\essai; tar -czf retour.tgz mac1.vhdx mac2.vhdx mac1.txt mac2.txt
+'<<<DISQUE'; [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\essai\retour.tgz'), 'InsertLineBreaks'); 'DISQUE>>>'
 Note "FIN : $script:rate echec(s)"
 exit [Math]::Min($script:rate, 1)

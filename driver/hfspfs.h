@@ -59,6 +59,7 @@ typedef struct _HFSP_VCB {
     BOOLEAN Gone;                   /* disque retire : plus aucun acces */
     BOOLEAN Purging;                /* protege par Global.Lock */
     LONG Wanted;                    /* quelqu'un attend que Busy retombe : la compression s'arrete */
+    LONG Pressing;                  /* compressions en cours : voir Step, dans convert.c */
     LONG PressDue;                  /* fichiers a compresser quand ils seront restes fermes un moment */
     BOOLEAN Checking;               /* montage ou verification : ignorer DO_VERIFY_VOLUME */
     ULONG Sector;
