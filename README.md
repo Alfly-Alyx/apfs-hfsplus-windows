@@ -33,6 +33,15 @@ To add a format: one function that creates it, one that reads it back, and one l
 
 Programs: the `FSCTL_HFSP_*` requests are described in `driver/demandes.h`.
 
+## Compression
+Files compressed by macOS are read as they are. From Windows, "Compress contents to save disk space" (Properties, Advanced) and the `compact` command
+compress files on APFS and HFS+ volumes, in the format of macOS: a Mac reads them without any tool. "Decompress" gives an ordinary file back.
+- **A marked folder**: new files in it are compressed, and a new folder inherits the mark. macOS does not know this mark, it only reads the files.
+- **A compressed file that is changed** becomes ordinary at the first write, then is compressed again: at once if it is small, a few seconds after it is closed otherwise. Changing a large compressed file therefore first takes its full size on the disk.
+- **A power cut or an unplugged disk** leaves either the old form of the file or the new one, with the same content.
+- **Repair**: a damaged compressed file becomes an ordinary file that keeps every piece still readable. A lost piece (64 KB) is replaced by zeros, and the repair names the file.
+- What the format does not allow: plain HFS; a file with a resource fork, which is where macOS puts the compressed content; more than 4 GB once compressed. Such files stay ordinary. A file that would not get smaller is left as it is.
+
 ## Maintenance: apfshfs-disk.exe
 `apfshfs-disk X:` chooses by itself: TRIM on an SSD, defragmentation on a hard disk. `/A` analyses, `/D` defragments, `/L` trims,
 `/C` checks without writing anything, `/F` repairs, `/V` gives details, `/AUTO` handles all our volumes. Messages in English, or in French on a French Windows.
@@ -85,7 +94,6 @@ APFS has no journal: each commit writes a new checkpoint, and the previous one s
 - Finder aliases work like symbolic links when their target is on the same volume, even if it was moved or renamed. An alias to another
   volume or to a server stays an ordinary file, because Windows cannot tell which drive it means. Windows cannot create aliases, and
   copying an alias with Explorer copies its target.
-- Files compressed by macOS are read as they are. Opening one for writing turns it into an ordinary file with the same content, as on a Mac; it then takes its full size on the disk.
 - `cmd.exe` keeps `mklink /J` and `mklink /H` for NTFS; PowerShell `New-Item` creates junctions and hard links.
 - The installer downloads a single version of VolFormat (1.1): to change it, update `$version` and `$attendu`.
 - Built with mingw-w64, not with Microsoft's WDK; test signature only.

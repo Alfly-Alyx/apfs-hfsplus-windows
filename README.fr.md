@@ -33,6 +33,15 @@ Pour ajouter un format : une fonction de création, une de relecture et une lign
 
 Programmes : les demandes `FSCTL_HFSP_*` sont décrites dans `driver/demandes.h`.
 
+## Compression
+Les fichiers compressés par macOS se lisent tels quels. Depuis Windows, « Compresser le contenu pour minimiser l'espace disque nécessaire » (Propriétés, Avancé) et la commande
+`compact` compressent les fichiers des volumes APFS et HFS+, au format de macOS : un Mac les lit sans aucun outil. « Décompresser » rend un fichier ordinaire.
+- **Dossier marqué** : ses nouveaux fichiers sont compressés, et un nouveau dossier hérite de la marque. macOS ne connaît pas cette marque, il lit seulement les fichiers.
+- **Un fichier compressé que l'on modifie** redevient ordinaire à la première écriture, puis est compressé de nouveau : tout de suite s'il est petit, sinon quelques secondes après sa fermeture. Modifier un gros fichier compressé prend donc d'abord toute sa taille sur le disque.
+- **Une coupure de courant ou un disque débranché** laisse l'ancienne forme du fichier ou la nouvelle, avec le même contenu.
+- **Réparation** : un fichier compressé abîmé devient un fichier ordinaire, qui garde chaque morceau encore lisible. Un morceau perdu (64 Ko) est remplacé par des zéros, et la réparation nomme le fichier.
+- Ce que le format ne permet pas : HFS simple ; un fichier qui a une branche de ressources, là où macOS place le contenu compressé ; plus de 4 Go une fois compressé. Ces fichiers restent ordinaires. Un fichier qui n'y gagnerait rien est laissé tel quel.
+
 ## Entretien : apfshfs-disk.exe
 `apfshfs-disk X:` choisit seul : TRIM sur un SSD, défragmentation sur un disque à plateaux. `/A` analyse, `/D` défragmente,
 `/L` TRIM, `/C` vérifie sans rien écrire, `/F` répare, `/V` détaille, `/AUTO` traite tous nos volumes. Messages en français si Windows l'est, sinon en anglais.
@@ -87,8 +96,6 @@ APFS n'a pas de journal : chaque validation écrit un nouveau point de contrôle
 - Un alias du Finder se suit comme un lien symbolique quand sa cible est dans le même volume, même déplacée ou renommée. Un alias vers
   un autre volume ou un serveur reste un fichier ordinaire : Windows ne peut pas savoir quel lecteur il désigne. Windows ne peut pas
   créer d'alias, et copier un alias avec l'Explorateur copie sa cible.
-- Les fichiers compressés par macOS se lisent tels quels. En ouvrir un en écriture en fait un fichier ordinaire de même contenu, comme sur un Mac ; il prend
-  alors toute sa taille sur le disque.
 - `mklink /J` et `mklink /H` sont réservés à NTFS par `cmd.exe` ; PowerShell `New-Item` crée jonctions et liens physiques.
 - L'installateur télécharge une seule version de VolFormat (1.1) : pour en changer, mettre à jour `$version` et `$attendu`.
 - Compilé avec mingw-w64, pas avec le WDK de Microsoft ; signature de test uniquement.
