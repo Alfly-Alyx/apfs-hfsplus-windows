@@ -58,7 +58,7 @@ Unicode true
     SetOverwrite on
 !macroend
 !define DESINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\ApfsHfs"
-Name "${NOM} 0.2 (test)" "APFS && HFS+ for Windows 0.2 (test)"
+Name "${NOM} 0.3 (test)" "APFS && HFS+ for Windows 0.3 (test)"
 OutFile "${SORTIE}"
 RequestExecutionLevel admin
 ShowInstDetails show
@@ -151,7 +151,7 @@ Section
     !insertmacro OPTIMISER "HFS"
     WriteUninstaller "$INSTDIR\Desinstaller.exe"
     WriteRegStr HKLM "${DESINST}" "DisplayName" "${NOM} (test)"
-    WriteRegStr HKLM "${DESINST}" "DisplayVersion" "0.2"
+    WriteRegStr HKLM "${DESINST}" "DisplayVersion" "0.3"
     WriteRegStr HKLM "${DESINST}" "UninstallString" '"$INSTDIR\Desinstaller.exe"'
     WriteRegStr HKLM "${DESINST}" "QuietUninstallString" '"$INSTDIR\Desinstaller.exe" /S'
     WriteRegDWORD HKLM "${DESINST}" "NoModify" 1
