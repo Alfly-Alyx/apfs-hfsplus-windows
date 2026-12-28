@@ -40,14 +40,14 @@ x86_64-w64-mingw32-gcc -shared -O2 -s -static -Wall -Wextra -D__USE_MINGW_ANSI_S
 ls -l "$O/apfshfs-menu.dll"
 # Entretien des volumes : defragmentation, TRIM, verification.
 x86_64-w64-mingw32-gcc -municode -D__USE_MINGW_ANSI_STDIO=1 -O2 -s -static -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 ${ESSAI:+-DHFSP_ESSAI} -Icore -o "$O/apfshfs-disk.exe" outils/apfshfs-disk.c outils/verifier.c outils/bitlocker.c outils/textes.c \
-  core/hfsp_check.c core/apfs_check.c $FS -ladvapi32 -lole32 -loleaut32 -ltaskschd -luuid
+  core/hfsp_check.c core/apfs_check.c core/pack_check.c $FS -ladvapi32 -lole32 -loleaut32 -ltaskschd -luuid
 ls -l "$O/apfshfs-disk.exe"
 # chkdsk : une DLL par format, appelee par le module commun de VolFormat.
 for d in "uapfs APFS" "uhfs+ HFSPLUS" "uhfs HFS"; do
   set -- $d
   x86_64-w64-mingw32-gcc -shared -D__USE_MINGW_ANSI_STDIO=1 -O2 -s -static -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DFORMAT=VERIFY_$2 \
     -Icore -o "$O/$1.dll" outils/chkdsk.c outils/chkdsk.def outils/console.c outils/verifier.c outils/bitlocker.c outils/textes.c \
-    core/hfsp_check.c core/apfs_check.c $FS &
+    core/hfsp_check.c core/apfs_check.c core/pack_check.c $FS &
 done
 wait
 ls -l "$O"/u*.dll

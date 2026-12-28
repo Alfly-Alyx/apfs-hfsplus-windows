@@ -122,7 +122,7 @@ struct hfsp_info {
     uint32_t create, modify, access; /* GMT, secondes depuis 1904 */
     struct hfsp_fork data;
     uint64_t rsrc_size;
-    struct hfsp_fork rsrc;    /* rempli pour un alias ou un fichier compresse */
+    struct hfsp_fork rsrc;    /* HFS simple : pour un alias seulement */
 };
 
 /* gen et last : retrouvent la place si le volume a change entre deux appels. */

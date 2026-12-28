@@ -5,6 +5,7 @@
 #include "hfsp_int.h"
 #include "alias.h"
 #include "pack.h"
+#include "fs_int.h"
 #include <string.h>
 
 static uint64_t ns_to_nt(int64_t t)
@@ -42,7 +43,7 @@ static void from_hfsp(const struct fs_vol *v, const struct hfsp_info *i, struct 
     o->access = from_mac(v, i->access);
     o->size = i->data.size; o->alloc = (uint64_t)i->data.blocks * v->block_size;
     o->data = i->data;
-    if (i->alias || i->compressed) { o->alias = i->alias; o->rsrc = i->rsrc; }
+    o->alias = i->alias; o->rsrc = i->rsrc;
 }
 
 static void from_apfs(const struct fs_vol *v, uint32_t vol, const struct apfs_info *i, struct fs_info *o)
@@ -493,7 +494,7 @@ static int leads_to_dir(struct fs_vol *v, uint32_t vol, uint64_t parent, const u
 /* ---- contenu range hors des donnees -------------------------------------- */
 
 /* Plages de la branche de ressources. HFSP_E_NOTFOUND : pas de branche, ou (*data) rangee dans l'attribut lui-meme. */
-static int rsrc_map(struct fs_vol *v, const struct fs_info *i, struct fs_map *m, uint64_t *size, const uint8_t **data)
+int fs_rsrc_map(struct fs_vol *v, const struct fs_info *i, struct fs_map *m, uint64_t *size, const uint8_t **data)
 {
     struct apfs_info a;
     int e;
@@ -526,7 +527,7 @@ static const struct xts_key *map_key(const struct fs_vol *v, const struct fs_map
     return m->u.a.key;
 }
 
-static int map_read(struct fs_vol *v, const struct fs_map *m, uint64_t off, uint8_t *b, uint32_t len)
+int fs_map_read(struct fs_vol *v, const struct fs_map *m, uint64_t off, uint8_t *b, uint32_t len)
 {
     const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
     void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
@@ -560,18 +561,8 @@ static int map_read(struct fs_vol *v, const struct fs_map *m, uint64_t off, uint
 
 /* ---- fichiers compresses -------------------------------------------------- */
 
-#define PACK_INSIDE_MAX 65552u
-
-struct fs_pack {
-    uint32_t method, chunks, inside_len, have;  /* have : morceau present dans out */
-    uint64_t size, packed;
-    uint8_t *inside, *table, *out;              /* contenu de l'attribut ; position et longueur de chaque morceau */
-    struct fs_map map;
-    uint8_t mapped;
-};
-
 /* Attribut com.apple.decmpfs. buf nul : l'en-tete seulement. */
-static int pack_attr(struct fs_vol *v, const struct fs_info *i, uint8_t *buf, uint32_t max, uint32_t *len)
+int fs_pack_attr(struct fs_vol *v, const struct fs_info *i, uint8_t *buf, uint32_t max, uint32_t *len)
 {
     const uint8_t *d;
     uint64_t size, stream;
@@ -587,7 +578,7 @@ static int pack_attr(struct fs_vol *v, const struct fs_info *i, uint8_t *buf, ui
         a.stream = stream; a.size = size;
         e = apfs_map_file(&v->u.a, vol_of(v, i), &a, &m.u.a);
         if (e) return e;
-        e = map_read(v, &m, 0, buf, (uint32_t)size);
+        e = fs_map_read(v, &m, 0, buf, (uint32_t)size);
         apfs_map_free(&v->u.a, &m.u.a);
     } else {
         if (size > max) return HFSP_E_UNSUPPORTED;
@@ -597,7 +588,7 @@ static int pack_attr(struct fs_vol *v, const struct fs_info *i, uint8_t *buf, ui
     return e;
 }
 
-static int pack_head(const uint8_t *b, uint32_t len, uint32_t *method, uint64_t *size)
+int fs_pack_head(const uint8_t *b, uint32_t len, uint32_t *method, uint64_t *size)
 {
     if (len < PACK_HEAD || memcmp(b, "fpmc", 4)) return HFSP_E_CORRUPT;
     *method = le32(b + 4); *size = le64(b + 8);
@@ -617,8 +608,8 @@ static int pack_size(struct fs_vol *v, struct fs_info *i)
     if (i->size) return HFSP_OK;
     b = ops->alloc(ctx, PACK_INSIDE_MAX);
     if (!b) return HFSP_E_NOMEM;
-    e = pack_attr(v, i, b, PACK_INSIDE_MAX, &len);
-    if (!e && !pack_head(b, len, &method, &size)) i->size = size;
+    e = fs_pack_attr(v, i, b, PACK_INSIDE_MAX, &len);
+    if (!e && !fs_pack_head(b, len, &method, &size)) i->size = size;
     ops->free(ctx, b);
     return e == HFSP_E_NOMEM ? e : HFSP_OK;             /* sinon, c'est la lecture du contenu qui dira l'erreur */
 }
@@ -632,11 +623,11 @@ static int pack_table(struct fs_vol *v, struct fs_pack *p)
     int e, pairs = p->method == 4 || p->method == 10;
     uint8_t h[24];
     if (pairs) {                /* ressource "cmpf" : longueur, nombre, puis position et longueur de chaque morceau */
-        e = p->packed < sizeof(h) ? HFSP_E_CORRUPT : map_read(v, &p->map, 0, h, 16);
+        e = p->packed < sizeof(h) ? HFSP_E_CORRUPT : fs_map_read(v, &p->map, 0, h, 16);
         if (e) return e;
         base = be32(h);
         if (base > p->packed - 8) return HFSP_E_CORRUPT;
-        e = map_read(v, &p->map, base, h, 8);
+        e = fs_map_read(v, &p->map, base, h, 8);
         if (e) return e;
         if (le32(h + 4) < p->chunks) return HFSP_E_CORRUPT;
         base += 4; at = base + 4;
@@ -644,7 +635,7 @@ static int pack_table(struct fs_vol *v, struct fs_pack *p)
     if (at + (uint64_t)p->chunks * (pairs ? 8 : 4) + (pairs ? 0 : 4) > p->packed) return HFSP_E_CORRUPT;
     p->table = ops->alloc(ctx, (size_t)p->chunks * 8 + 8);
     if (!p->table) return HFSP_E_NOMEM;
-    e = map_read(v, &p->map, at, p->table, pairs ? p->chunks * 8 : p->chunks * 4 + 4);
+    e = fs_map_read(v, &p->map, at, p->table, pairs ? p->chunks * 8 : p->chunks * 4 + 4);
     if (e) return e;
     if (!pairs) for (i = p->chunks; i--; ) {            /* debuts, le dernier suivi de la fin : vers position et longueur */
         uint32_t a = le32(p->table + 4 * i), b = i + 1 == p->chunks ? le32(p->table + 4 * i + 4) : le32(p->table + 8 * i + 8);
@@ -685,9 +676,9 @@ int fs_pack_open(struct fs_vol *v, const struct fs_info *i, struct fs_pack **out
     p->have = ~0u;
     p->inside = ops->alloc(ctx, PACK_INSIDE_MAX);
     p->out = ops->alloc(ctx, PACK_CHUNK);
-    e = p->inside && p->out ? pack_attr(v, i, p->inside, PACK_INSIDE_MAX, &p->inside_len) : HFSP_E_NOMEM;
+    e = p->inside && p->out ? fs_pack_attr(v, i, p->inside, PACK_INSIDE_MAX, &p->inside_len) : HFSP_E_NOMEM;
     if (e == HFSP_E_NOTFOUND) e = HFSP_E_CORRUPT;
-    if (!e) e = pack_head(p->inside, p->inside_len, &p->method, &p->size);
+    if (!e) e = fs_pack_head(p->inside, p->inside_len, &p->method, &p->size);
     if (!e && (!pack_known(p->method, &inside) || p->size != i->size || p->size > PACK_MAX)) e = HFSP_E_UNSUPPORTED;
     if (e) goto fail;
     p->chunks = (uint32_t)((p->size + PACK_CHUNK - 1) / PACK_CHUNK);
@@ -702,7 +693,7 @@ int fs_pack_open(struct fs_vol *v, const struct fs_info *i, struct fs_pack **out
         ops->free(ctx, p->inside);
         p->inside = NULL;
         if (p->chunks) {
-            e = rsrc_map(v, i, &p->map, &p->packed, &data);
+            e = fs_rsrc_map(v, i, &p->map, &p->packed, &data);
             if (!e) { p->mapped = 1; e = pack_table(v, p); }
             else if (e == HFSP_E_NOTFOUND) e = HFSP_E_CORRUPT;
             if (e) goto fail;
@@ -726,9 +717,10 @@ static int pack_load(struct fs_vol *v, struct fs_pack *p, uint32_t chunk)
     int e = HFSP_OK;
     p->have = ~0u;
     len = p->inside ? p->inside_len - PACK_HEAD : le32(p->table + 8 * chunk + 4);
+    if (p->loose && !len) { memset(p->out, 0, n); p->have = chunk; return HFSP_OK; }
     work = ops->alloc(ctx, room + (p->inside ? 0 : len));
     if (!work) return HFSP_E_NOMEM;
-    if (!p->inside) e = map_read(v, &p->map, le32(p->table + 8 * chunk), work + room, len);
+    if (!p->inside) e = fs_map_read(v, &p->map, le32(p->table + 8 * chunk), work + room, len);
     if (!e && pack_chunk(p->method, p->inside ? p->inside + PACK_HEAD : work + room, len, p->out, n, work)) e = HFSP_E_CORRUPT;
     ops->free(ctx, work);
     if (!e) p->have = chunk;
@@ -761,7 +753,7 @@ static int alias_read(struct fs_vol *v, const struct fs_info *i, int rsrc, uint6
     struct fs_map m;
     const uint8_t *data = NULL;
     *n = 0;
-    if (rsrc) e = rsrc_map(v, i, &m, all, &data);
+    if (rsrc) e = fs_rsrc_map(v, i, &m, all, &data);
     else if (v->type == FS_HFSP) { *all = i->data.size; e = hfsp_map_fork(&v->u.h, (uint32_t)i->id, 0, &i->data, &m.u.h); }
     else {
         struct apfs_info a;
@@ -773,7 +765,7 @@ static int alias_read(struct fs_vol *v, const struct fs_info *i, int rsrc, uint6
     if (from < *all) *n = *all - from < max ? (uint32_t)(*all - from) : max;
     e = from >= *all ? HFSP_E_NOTFOUND : HFSP_OK;
     if (data) { if (!e) memcpy(b, data + from, *n); return e; }
-    if (!e) e = map_read(v, &m, from, b, *n);
+    if (!e) e = fs_map_read(v, &m, from, b, *n);
     fs_map_free(v, &m);
     return e;
 }
@@ -1267,20 +1259,44 @@ static void unpacking(struct fs_vol *v, int on)
 
 int fs_unpack(struct fs_vol *v, struct fs_info *i)
 {
-    const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
-    void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
     struct fs_pack *p = NULL;
-    struct fs_info t = *i;
-    struct fs_map m;
-    uint64_t at, size = i->size;
-    uint32_t step = v->block_size > 4 * PACK_CHUNK ? v->block_size : 4 * PACK_CHUNK;
-    uint8_t *buf = NULL;
-    int e = can_write(v, i), mapped = 0, rsrc;
+    int e = can_write(v, i);
     if (e) return e;
     if (!i->compressed || i->kind != HFSP_FILE) return HFSP_E_INVAL;
     e = fs_pack_open(v, i, &p);
+    if (!e) e = fs_unpack_from(v, i, p);
+    fs_pack_close(v, p);
+    return e;
+}
+
+int fs_unflag(struct fs_vol *v, struct fs_info *i)
+{
+    int e = can_write(v, i);
     if (e) return e;
-    rsrc = p->mapped;
+    unpacking(v, 1);
+    if (v->type == FS_APFS) {
+        struct apfs_info a;
+        e = resized_apfs(v, i, &a, apfs_unpacked(&v->u.a, vol_of(v, i), i->id, ~0ull, 0, &a));
+    } else {
+        struct hfsp_info h;
+        e = resized(v, i, &h, hfsp_unpacked(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id, ~0ull, 0, &h));
+    }
+    unpacking(v, 0);
+    if (!e) i->compressed = 0;
+    return e;
+}
+
+int fs_unpack_from(struct fs_vol *v, struct fs_info *i, struct fs_pack *p)
+{
+    const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
+    void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
+    struct fs_info t = *i;
+    struct fs_map m;
+    uint64_t at, size = p->size;
+    uint32_t step = v->block_size > 4 * PACK_CHUNK ? v->block_size : 4 * PACK_CHUNK;
+    uint8_t *buf = NULL;
+    int e = can_write(v, i), mapped = 0, rsrc = p->mapped;
+    if (e) return e;
     unpacking(v, 1);
     e = fs_set_size(v, &t, 0, 0);       /* blocs laisses par une conversion coupee */
     if (!e && size) {
@@ -1316,7 +1332,6 @@ int fs_unpack(struct fs_vol *v, struct fs_info *i)
     unpacking(v, 0);
     if (mapped) fs_map_free(v, &m);
     if (buf) ops->free(ctx, buf);
-    fs_pack_close(v, p);
     if (e) return e;
     t.compressed = 0;
     memset(&t.rsrc, 0, sizeof(t.rsrc));
@@ -1483,7 +1498,7 @@ static int press_sample(struct fs_vol *v, struct fs_press *p)
         uint32_t len;
         int e;
         if (off + PACK_CHUNK > p->i.size) off -= PACK_CHUNK;
-        e = map_read(v, &p->src, off, p->in, PACK_CHUNK);
+        e = fs_map_read(v, &p->src, off, p->in, PACK_CHUNK);
         if (e) return e;
         len = deflate_chunk(p->in, PACK_CHUNK, p->out, PACK_CHUNK, p->work);
         if (len && len < PACK_CHUNK / 16 * 15) return HFSP_OK;
@@ -1498,7 +1513,7 @@ int fs_press_step(struct fs_vol *v, struct fs_press *p, uint32_t chunks, int *do
         uint64_t off = (uint64_t)p->next * PACK_CHUNK;
         uint32_t n = p->i.size - off < PACK_CHUNK ? (uint32_t)(p->i.size - off) : PACK_CHUNK, len;
         uint8_t *slot;
-        e = map_read(v, &p->src, off, p->in, n);
+        e = fs_map_read(v, &p->src, off, p->in, n);
         if (e) return e;
         len = deflate_chunk(p->in, n, p->out, n, p->work);
         if (!len) { p->out[0] = 0xff; memcpy(p->out + 1, p->in, n); len = n + 1; }     /* tel quel */

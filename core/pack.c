@@ -106,8 +106,8 @@ static int lengths(struct bits *b, struct inflate *z)
     return plant(&z->lit, z->len, (uint32_t)nl + 257, 0) || plant(&z->dist, z->len + nl + 257, (uint32_t)nd + 1, 1) ? -1 : 0;
 }
 
-/* Octets produits, ou -1. */
-static int64_t inflate(const uint8_t *in, uint32_t len, uint8_t *out, uint32_t max, struct inflate *z)
+/* Octets produits, ou -1. *used : octets lus. */
+static int64_t inflate(const uint8_t *in, uint32_t len, uint8_t *out, uint32_t max, struct inflate *z, uint32_t *used)
 {
     static const uint16_t lbase[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
     static const uint8_t lext[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
@@ -155,7 +155,19 @@ static int64_t inflate(const uint8_t *in, uint32_t len, uint8_t *out, uint32_t m
             for (; l; l--, n++) out[n] = out[n - far];
         }
     } while (!last);
+    *used = (uint32_t)(b.p - in) - b.n / 8;
     return n;
+}
+
+static uint32_t adler(const uint8_t *p, uint32_t n)
+{
+    uint32_t a = 1, b = 0;
+    while (n) {
+        uint32_t k = n < 5552 ? n : 5552;
+        for (n -= k; k; k--) { a += *p++; b += a; }
+        a %= 65521; b %= 65521;
+    }
+    return b << 16 | a;
 }
 
 /* ---- methodes ---------------------------------------------------------------- */
@@ -171,20 +183,28 @@ size_t pack_scratch(void)
     return sizeof(struct inflate) > sizeof(lzfse_decoder_state) ? sizeof(struct inflate) : sizeof(lzfse_decoder_state);
 }
 
-int pack_chunk(uint32_t m, const uint8_t *in, uint32_t len, uint8_t *out, uint32_t max, void *scratch)
+int64_t pack_unfold(uint32_t m, const uint8_t *in, uint32_t len, uint8_t *out, uint32_t max, void *scratch, uint32_t *used)
 {
     int raw = 1;
     if (m == 1) {
-        if (len < max) return -1;
-        memcpy(out, in, max);
-        return 0;
+        *used = len < max ? len : max;
+        memcpy(out, in, *used);
+        return *used;
     }
     if (len < 2) return -1;
     switch (m) {
     case 3: case 4:
         raw = in[0] != 0x78;
         if (raw && (in[0] & 15) != 15) return -1;
-        if (!raw) return inflate(in + 2, len - 2, out, max, scratch) == max ? 0 : -1;
+        if (!raw) {
+            int64_t n = inflate(in + 2, len - 2, out, max, scratch, used);
+            const uint8_t *t = in + 2 + (n < 0 ? 0 : *used);
+            if (n < 0) return -1;
+            *used += 2;
+            if (len - *used < 4) return n;          /* somme absente : macOS n'ecrit jamais ainsi */
+            *used += 4;
+            return adler(out, (uint32_t)n) == ((uint32_t)t[0] << 24 | (uint32_t)t[1] << 16 | (uint32_t)t[2] << 8 | t[3]) ? n : -1;
+        }
         break;
     case 7: case 8:
         raw = in[0] == 6;
@@ -194,7 +214,8 @@ int pack_chunk(uint32_t m, const uint8_t *in, uint32_t len, uint8_t *out, uint32
             s.src = in; s.src_end = in + len;
             s.dst = s.dst_begin = out; s.dst_end = out + max;
             lzvn_decode(&s);
-            return s.dst == out + max ? 0 : -1;
+            *used = (uint32_t)(s.src - in);
+            return s.dst == out + max || s.end_of_stream ? s.dst - out : -1;
         }
         break;
     case 11: case 12:
@@ -206,7 +227,8 @@ int pack_chunk(uint32_t m, const uint8_t *in, uint32_t len, uint8_t *out, uint32
             s->src = s->src_begin = in; s->src_end = in + len;
             s->dst = s->dst_begin = out; s->dst_end = out + max;
             e = lzfse_decode(s);
-            return (e == LZFSE_STATUS_OK || e == LZFSE_STATUS_DST_FULL) && s->dst == out + max ? 0 : -1;
+            *used = (uint32_t)(s->src - in);
+            return e == LZFSE_STATUS_OK || (e == LZFSE_STATUS_DST_FULL && s->dst == out + max) ? s->dst - out : -1;
         }
         break;
     case 13: case 14:
@@ -214,13 +236,21 @@ int pack_chunk(uint32_t m, const uint8_t *in, uint32_t len, uint8_t *out, uint32
         if (raw && (in[0] & 15) != 15) return -1;
         if (!raw) {
             size_t got = 0;
-            return zbm_decompress(out, max, in, len, &got) || got != max ? -1 : 0;
+            *used = len;
+            return zbm_decompress(out, max, in, len, &got) ? -1 : (int64_t)got;
         }
         break;
     case 9: case 10: break;
     default: return -1;
     }
-    if (len - 1 < max) return -1;       /* un octet, puis le contenu tel quel */
-    memcpy(out, in + 1, max);
-    return 0;
+    raw = len - 1 < max ? (int)len - 1 : (int)max;      /* un octet, puis le contenu tel quel */
+    *used = (uint32_t)raw + 1;
+    memcpy(out, in + 1, (size_t)raw);
+    return raw;
+}
+
+int pack_chunk(uint32_t m, const uint8_t *in, uint32_t len, uint8_t *out, uint32_t max, void *scratch)
+{
+    uint32_t used;
+    return pack_unfold(m, in, len, out, max, scratch, &used) == max ? 0 : -1;
 }

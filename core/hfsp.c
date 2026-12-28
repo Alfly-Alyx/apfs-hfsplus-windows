@@ -553,7 +553,7 @@ int hi_parse_rec(const struct hfsp_vol *v, const uint8_t *d, uint32_t dl, struct
         default: o->kind = HFSP_SPECIAL; break;
         }
         o->alias = (fflags & 0x8000) != 0 && o->kind == HFSP_FILE;
-        if (o->alias || o->compressed) hi_parse_fork(d + 168, &o->rsrc);
+        hi_parse_fork(d + 168, &o->rsrc);
         if (hi_is_journal(v, o->cnid)) o->locked = o->invisible = 1;
         if (link && ft == OSTYPE('h','l','n','k') && cr == OSTYPE('h','f','s','+'))
             *link = be32(d + 44);

@@ -811,6 +811,7 @@ static int do_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64
     uint64_t old;
     int e = file_open(c, f, id, &x);
     if (e) return e;
+    if (size == ~0ull) size = x.size;           /* que la marque */
     if (size > x.alloc) return HFSP_E_INVAL;
     old = x.size;
     x.size = size;
@@ -821,6 +822,7 @@ static int do_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64
     if (!e) e = file_store(c, f, &x);
     if (!e) e = size_stats(c, f, le64(x.n.v + IN_PARENT), (int64_t)(size - old));
     if (!e) e = xattr_drop(c, f, id, "com.apple.decmpfs");
+    if (e == HFSP_E_NOTFOUND) e = HFSP_OK;
     if (!e && rsrc) e = xattr_drop(c, f, id, "com.apple.ResourceFork");
     return e;
 }
@@ -1398,8 +1400,8 @@ int apfs_unpacked(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t si
     int e = allowed(c, f);
     if (e) return e;
     AP_RUN(c, e, do_unpacked(c, f, id, size, rsrc));
-    if (e) (void)apfs_set_size(c, f, id, 0, out);       /* toujours compresse : rendre ses blocs */
-    else tidy(c, f);
+    if (e && size != ~0ull) (void)apfs_set_size(c, f, id, 0, out);       /* toujours compresse : rendre ses blocs */
+    if (!e) tidy(c, f);
     return e ? e : apfs_get(c, f, id, out);
 }
 

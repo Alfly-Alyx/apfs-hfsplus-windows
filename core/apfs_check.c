@@ -1280,7 +1280,10 @@ static int check_flags(struct ck *k, struct vol *v)
             if (ap_field(&in, X_DIRSTATS, &sz)) e = set_field(k, &in, X_DIRSTATS, 0, NULL, 0);
         }
         if ((g & I_CLONED) && !(g & I_EVER_CLONED) && !(f & I_CLONED)) g |= I_EVER_CLONED;
-        b = o->xattrs & XA_CMP ? b | 0x20 : b & ~0x20u;
+        /* Compresse. Sans l'attribut mais avec des ressources, le contenu se retrouve peut-etre : voir pack_check.c. Un attribut sans la
+         * marque ne compte que si le fichier n'a pas de contenu ordinaire. */
+        if (!(o->xattrs & XA_CMP)) { if (!(o->xattrs & XA_RSRC)) b &= ~0x20u; }
+        else { uint32_t at = ap_field(&in, X_DSTREAM, &sz); if (!at || !le64(in.v + at)) b |= 0x20; }
         if (in.len == r->vlen && g == f && b == bsd && !le16(in.v + 82) && ((f & F_LONGSIZE) || !le64(in.v + 84))) continue;
         bad(k, "Fichier %llu : indicateurs incoherents.", (unsigned long long)o->id);
         put64(in.v + IN_FLAGS, g); put32(in.v + IN_BSD, b); put16(in.v + 82, 0);

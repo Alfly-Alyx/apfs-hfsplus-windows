@@ -1454,31 +1454,39 @@ static int with_rec(struct hfsp_vol *v, struct packed *a, op_fn fn)
  * vides d'un fichier ordinaire. */
 static const char freeing[] = "apfshfs.freeing";
 
+static int parent_of(struct hfsp_vol *v, uint32_t cnid, uint32_t *parent)
+{
+    uint16_t *name = v->ops->alloc(v->ctx, HFSP_NAME_MAX * sizeof(*name));
+    uint32_t len;
+    int e = name ? hi_get_thread(v, cnid, parent, name, &len) : HFSP_E_NOMEM;
+    if (name) v->ops->free(v->ctx, name);
+    return e;
+}
+
 static int note_freeing(struct hfsp_vol *v, uint32_t cnid)
 {
     struct packed a;
     uint8_t b[4];
-    uint16_t name[HFSP_NAME_MAX];
-    uint32_t len;
     int e;
     memset(&a, 0, sizeof(a));
     wb32(b, cnid);
     a.cnid = HFSP_ROOT_CNID; a.attr = b; a.len = cnid ? 4 : 0; a.name = freeing;
-    e = hi_get_thread(v, HFSP_ROOT_CNID, &a.parent, name, &len);
+    e = parent_of(v, HFSP_ROOT_CNID, &a.parent);
     return e ? e : with_rec(v, &a, do_mark);
 }
 
 static void finish_freeing(struct hfsp_vol *v)
 {
     uint8_t b[8];
-    uint16_t name[HFSP_NAME_MAX];
     uint32_t len, cnid, parent;
     struct hfsp_fork f;
     struct loc l;
     int e, rsrc, was = v->w->unpack;
     if (v->plain || !v->w->st.attr.blocks || hfsp_xattr(v, HFSP_ROOT_CNID, freeing, b, sizeof(b), &len)) return;
     cnid = len == 4 ? be32(b) : 0;
-    if (cnid >= 16 && !hi_get_thread(v, cnid, &parent, name, &len) && !loc_cnid_find(v, parent, cnid, &l) && !loc_isdir(v, &l)) {
+    e = cnid >= 16 ? parent_of(v, cnid, &parent) : HFSP_E_NOTFOUND;
+    if (e == HFSP_E_NOMEM) return;
+    if (!e && !loc_cnid_find(v, parent, cnid, &l) && !loc_isdir(v, &l)) {
         rsrc = !(l.d[41] & 0x20);
         fork_get(v, &l, rsrc, &f);
         v->w->unpack = 1;
@@ -1543,8 +1551,9 @@ static int do_unpacked(struct hfsp_vol *v, void *arg)
     int left = 0, e = loc_cnid_find(v, a->parent, a->cnid, &l);
     a->more = 0;
     if (e) return e;
-    if (v->plain || loc_isdir(v, &l) || !(l.d[41] & 0x20)) return HFSP_E_INVAL;
+    if (v->plain || loc_isdir(v, &l) || (!(l.d[41] & 0x20) && !v->w->unpack)) return HFSP_E_INVAL;
     fork_get(v, &l, 0, &f);
+    if (a->size == ~0ull) a->size = f.size;     /* que la marque */
     if (a->size > (uint64_t)f.blocks * v->block_size) return HFSP_E_INVAL;
     f.size = a->size;
     fork_put(v, &l, 0, &f);
@@ -1578,7 +1587,7 @@ int hfsp_unpacked(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t s
         e = run(v, do_unpacked, &a);
         finish_freeing(v);
     }
-    if (e) (void)resize(v, parent, cnid, 0, RS_SIZE, 0, NULL);          /* toujours compresse : rendre ses blocs */
+    if (e && size != ~0ull) (void)resize(v, parent, cnid, 0, RS_SIZE, 0, NULL);          /* toujours compresse : rendre ses blocs */
     return e;
 }
 

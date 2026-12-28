@@ -10,6 +10,7 @@
 #include "textes.h"
 #include "../core/hfsp_check.h"
 #include "../core/apfs_check.h"
+#include "../core/pack_check.h"
 #include "../core/recognize.h"
 #include "../core/cs.h"
 #include "../core/fs.h"
@@ -220,8 +221,27 @@ static void GiveBack(const wchar_t *Device, KEYRING *Ring, DWORD Count)
     CloseHandle(h);
 }
 
+/* Les arbres sont sains : contenu des fichiers compresses. */
+static int Packed(const struct hfsp_ops *Access, void *a, uint64_t Size, const KEYRING *Ring, DWORD Keys, DWORD Sector, BOOL Fix, void (*Say)(void *, const char *),
+                  void *Context, VERIFY_RESULT *Result)
+{
+    struct pack_check p = { 0 };
+    FILETIME Now, Local;
+    int e;
+    GetSystemTimeAsFileTime(&Now);
+    FileTimeToLocalFileTime(&Now, &Local);
+    p.repair = Fix; p.sector = Sector;
+    p.gmt = (ULONGLONG)Now.dwHighDateTime << 32 | Now.dwLowDateTime;
+    p.tz = (int32_t)((LONGLONG)(((ULONGLONG)Local.dwHighDateTime << 32 | Local.dwLowDateTime) - p.gmt) / 10000000);
+    p.say = Say; p.say_ctx = Context; p.text = Translate;
+    p.keys = Ring ? (const struct apfs_check_key *)Ring->Key : NULL; p.nkeys = Keys;
+    e = pack_check(Access, a, Size, &p);
+    Result->Found += p.found; Result->Left += p.left;
+    return e;
+}
+
 /* Volume HFS+ sous CoreStorage. Un volume que le driver ne saurait pas ecrire n'est pas repare non plus. */
-static int CheckInside(DISK *d, const KEYRING *Ring, DWORD Keys, struct hfsp_check *r)
+static int CheckInside(DISK *d, const KEYRING *Ring, DWORD Keys, struct hfsp_check *r, VERIFY_RESULT *Result)
 {
     struct cs_vol *c = Alloc(d, sizeof(*c));
     DWORD i;
@@ -231,6 +251,7 @@ static int CheckInside(DISK *d, const KEYRING *Ring, DWORD Keys, struct hfsp_che
     if (!e) {
         for (i = 0; c->shut == HFSP_E_LOCKED && i < Keys; i++) if (!memcmp(Ring->Key[i].Volume, c->uuid, 16)) (void)cs_set_key(c, Ring->Key[i].Key);
         e = c->shut ? c->shut : r->repair && !c->writable ? HFSP_E_UNSUPPORTED : hfsp_check(&cs_ops, c, c->size, r);
+        if (!e && !r->left && !d->Trial) e = Packed(&cs_ops, c, c->size, Ring, 0, d->Sector, r->repair != 0, r->say, r->say_ctx, Result);
         cs_close(c);
     }
     Free(d, c);
@@ -262,6 +283,7 @@ static void Quiet(void *Context, const char *Line) { (void)Context; (void)Line; 
 static int Examine(DISK *d, int Kind, BOOL Storage, BOOL Fix, const KEYRING *Ring, DWORD Keys, void (*Say)(void *, const char *), void *Context, VERIFY_RESULT *Result)
 {
     FILETIME Now, Local;
+    VERIFY_RESULT Inside = { 0 };
     int e;
     GetSystemTimeAsFileTime(&Now);
     FileTimeToLocalFileTime(&Now, &Local);
@@ -278,9 +300,11 @@ static int Examine(DISK *d, int Kind, BOOL Storage, BOOL Fix, const KEYRING *Rin
         r.repair = Fix; r.sector = d->Sector;
         r.now_gmt = Since1904(&Now); r.now_local = Since1904(&Local);
         r.say = Say; r.say_ctx = Context; r.text = Translate;
-        e = Storage ? CheckInside(d, Ring, Keys, &r) : hfsp_check(&Ops, d, d->Size, &r);
+        e = Storage ? CheckInside(d, Ring, Keys, &r, &Inside) : hfsp_check(&Ops, d, d->Size, &r);
         Result->Found = r.found; Result->Left = r.left; Result->Files = r.files; Result->Folders = r.folders;
     }
+    if (Storage) { Result->Found += Inside.Found; Result->Left += Inside.Left; }
+    else if (!e && !Result->Left && !d->Trial && Kind != VERIFY_HFS) e = Packed(&Ops, d, d->Size, Ring, Keys, d->Sector, Fix, Say, Context, Result);
     return e;
 }
 
