@@ -12,4 +12,4 @@ mkdir "$W/e"; cp "$B/apfshfs-format.dll" "$B/apfshfs-menu.dll" "$B/apfshfs-disk.
 osslsigncode sign -h sha256 -ph -certs "$W/c.pem" -key "$W/k.pem" -n "APFS & HFS+ for Windows (essai)" -in "$B/apfshfsd.sys" -out "$W/e/apfshfsd.sys" >/dev/null
 makensis -V2 -DENTREE="$W/e" -DSORTIE="$K/ApfsHfs-setup.exe" "$R/setup/apfshfs.nsi"
 openssl x509 -in "$W/c.pem" -outform der -out "$K/essai.cer"
-cp "$R"/tests/github/*.ps1 "$R/setup/optimisation.ps1" "$W/a/apfshfs-disk.exe" "$K/"
+cp "$R"/tests/github/*.ps1 "$R/setup/optimisation.ps1" "$R/setup/volformat.ps1" "$W/a/apfshfs-disk.exe" "$K/"

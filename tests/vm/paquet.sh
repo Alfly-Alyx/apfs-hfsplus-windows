@@ -4,6 +4,6 @@
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd); K=$(cd "$1" && pwd); Z=$(realpath -m "$2"); W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 D="$W/ApfsHfs-essai-VM"; mkdir "$D"
-rm -f "$K/uraw.dll" "$K/ancien.exe"         # essais reserves a GitHub
+rm -f "$K/ancien.exe"         # essais reserves a GitHub
 cp "$K"/* "$R"/tests/vm/*.cmd "$R/tests/vm/README.txt" "$D/"
 rm -f "$Z"; cd "$W"; zip -qr "$Z" "$(basename "$D")"

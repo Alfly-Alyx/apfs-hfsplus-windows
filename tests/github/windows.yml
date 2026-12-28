@@ -14,7 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         essai: [essai.ps1]          # lancer.sh met ici la liste de SCRIPT : une machine par essai
-    runs-on: windows-2022
+        machine: [windows-2022]     # et celle de MACHINES
+    runs-on: ${{ matrix.machine }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

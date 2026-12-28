@@ -566,9 +566,8 @@ public static class Brut {      // octets d'une partition, lus sur le disque
     Voir 'aucun evenement 55' { @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 55; StartTime = $t } -ErrorAction SilentlyContinue).Count } '0'
     Vdisk 'etrangers.vhdx' 'detach vdisk'
 }
-if (Test-Path "$Kit\uraw.dll") {
+if (Test-Path C:\Windows\System32\uraw.dll) {        # installe par VolFormat
     Note '== vrai chkdsk, avec le module de VolFormat'
-    Copy-Item "$Kit\uraw.dll" C:\Windows\System32\
     function Chkdsk($quoi, $code, $texte, [string[]]$o) {
         $r = ('N' | & C:\Windows\System32\chkdsk.exe @o 2>&1) -join ' '; $c = $LASTEXITCODE
         Note "   $($r -replace '\s+', ' ')"; Voir "chkdsk $o, $quoi" { "$c $($r -match $texte)" } "$code True"
@@ -589,7 +588,6 @@ if (Test-Path "$Kit\uraw.dll") {
     "select vdisk file=C:\essai\abime.vhdx`nattach vdisk`nrescan" | Set-Content C:\essai\d.txt -Encoding ascii
     diskpart /s C:\essai\d.txt | Out-Null; Start-Sleep 4
     foreach ($d in $abimes) { Chkdsk 'abime' 3 '(errors|anomalies)' $d; Chkdsk 'abime' 1 ', 0 remaining|reste 0' $d, '/f'; Chkdsk 'repare' 0 ' 0 (errors|anomalies)' $d }
-    Remove-Item C:\Windows\System32\uraw.dll
 }
 "select vdisk file=C:\essai\abime.vhdx`ndetach vdisk" | Set-Content C:\essai\d.txt -Encoding ascii
 diskpart /s C:\essai\d.txt | Out-Null

@@ -48,8 +48,7 @@ Clones, instantanés et liens restent intacts : un fichier qui partage ses blocs
 
 ## chkdsk
 `uapfs.dll`, `uhfs+.dll` et `uhfs.dll` exportent `ChkdskEx`, chacune pour un seul format ; sur un autre volume elles
-n'écrivent rien. `chkdsk` les atteint par le `uraw.dll` commun de VolFormat, que ce projet n'installe pas. `/f` répare, `/x` démonte d'abord.
-Ce module est dans les sources de VolFormat, pas encore dans une version publiée.
+n'écrivent rien. `chkdsk` les atteint par le `uraw.dll` commun de VolFormat, installé par sa version 1.1 ou plus récente. `/f` répare, `/x` démonte d'abord.
 
 ### Fenêtre de réparation
 Quand un volume est abîmé, Windows peut proposer « Analyser et réparer », puis « Réparer ce lecteur », comme pour ses propres formats. Il demande
@@ -64,7 +63,7 @@ L'installateur inscrit aussi `apfshfs-disk.exe` pour le futur `defrag.com` commu
 
 ## Installer
 `setup/apfshfs.nsi` (NSIS) produit `ApfsHfs-setup.exe` (`/S` : silencieux ; anglais ou français). Il installe le pilote
-puis, si VolFormat est absent, lance `setup/volformat.ps1` : téléchargement de
+puis, si VolFormat est absent ou plus ancien que la 1.1, lance `setup/volformat.ps1` : téléchargement de
 `VolFormat-setup.exe` d'une version fixe publiée sur GitHub, comparaison avec l'empreinte SHA-256 inscrite dans
 ce script (`$version`, `$attendu`), puis installation silencieuse. Les formats sont ajoutés à VolFormat seulement s'il est présent
 à la fin. Sans connexion, ou si l'empreinte ne correspond pas, le pilote est installé seul. La désinstallation laisse VolFormat en place.
@@ -90,7 +89,7 @@ APFS n'a pas de journal : chaque validation écrit un nouveau point de contrôle
 - Les fichiers compressés par macOS se lisent tels quels. En ouvrir un en écriture en fait un fichier ordinaire de même contenu, comme sur un Mac ; il prend
   alors toute sa taille sur le disque.
 - `mklink /J` et `mklink /H` sont réservés à NTFS par `cmd.exe` ; PowerShell `New-Item` crée jonctions et liens physiques.
-- L'installateur connaît une seule version de VolFormat (1.0.1) : pour en changer, mettre à jour `$version` et `$attendu`.
+- L'installateur télécharge une seule version de VolFormat (1.1) : pour en changer, mettre à jour `$version` et `$attendu`.
 - Compilé avec mingw-w64, pas avec le WDK de Microsoft ; signature de test uniquement.
 
 ## Auteurs du code repris
