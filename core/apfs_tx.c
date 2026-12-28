@@ -812,18 +812,19 @@ static void trim_freed(struct apfs_ct *c)
     w->trim.n = 0;
 }
 
-/* Une erreur ici ne perd rien. */
-static void zero(struct apfs_ct *c, uint64_t start, uint64_t len)
+int ap_zero(struct apfs_ct *c, uint64_t start, uint64_t len)
 {
     uint32_t n = 64;
-    uint8_t *b = len ? c->ops->alloc(c->ctx, (size_t)n * c->block_size) : NULL;
-    if (!b) return;
+    int e = HFSP_OK;
+    uint8_t *b = c->ops->alloc(c->ctx, (size_t)n * c->block_size);
+    if (!b) return HFSP_E_NOMEM;
     memset(b, 0, (size_t)n * c->block_size);
-    for (; len; start += n, len -= n) {
+    for (; len && !e; start += n, len -= n) {
         if (n > len) n = (uint32_t)len;
-        if (c->ops->write(c->ctx, start * c->block_size, b, n * c->block_size)) break;
+        e = c->ops->write(c->ctx, start * c->block_size, b, n * c->block_size);
     }
     c->ops->free(c->ctx, b);
+    return e;
 }
 
 int ap_wipe_free(struct apfs_ct *c, uint64_t *at)
@@ -841,14 +842,14 @@ int ap_wipe_free(struct apfs_ct *c, uint64_t *at)
     had = k->bits != NULL;
     e = ap_chunk_load(c, k);
     if (e) return e;
-    for (; j <= end; j++) {
+    for (; j <= end && !e; j++) {
         if (j < end && !bit(k, j)) continue;
-        if (j > from) zero(c, base + from, j - from);
+        if (j > from) e = ap_zero(c, base + from, j - from);
         from = j + 1;
     }
     if (!had && k->bits) { put(c, k->bits); k->bits = NULL; }
-    *at = end < k->count ? base + end : base + w->bpc;
-    return HFSP_OK;
+    if (!e) *at = end < k->count ? base + end : base + w->bpc;
+    return e;
 }
 
 int apfs_trim(struct apfs_ct *c, uint64_t *bytes)

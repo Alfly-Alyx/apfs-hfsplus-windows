@@ -8,6 +8,7 @@
 #include "apfs_int.h"
 
 #define RUNS_PER_OP 16
+#define ZERO_BLOCKS 1024u        /* mis a zero par plage, pendant le chiffrement d'un volume existant */
 #define OWN_BLOCKS  256u
 #define COPY_BLOCKS 16u
 #ifndef GATHER_BLOCKS
@@ -519,8 +520,11 @@ static int do_reserve(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_
         if (e && e != HFSP_E_NOTFOUND) return e;
         if (!e && p.off + p.len != x.alloc) return HFSP_E_CORRUPT;
         if (!e && p.phys) goal = p.phys + p.len / c->block_size;
-        e = ap_alloc(c, f, (want - x.alloc) / c->block_size, 1, goal, &a.phys, &got);
+        got = (want - x.alloc) / c->block_size;
+        if (f->mixed && got > ZERO_BLOCKS) got = ZERO_BLOCKS;
+        e = ap_alloc(c, f, got, 1, goal, &a.phys, &got);
         if (e == HFSP_E_NOSPACE && i) break;
+        if (!e && f->mixed) e = ap_zero(c, a.phys, got);    /* sinon, d'anciennes donnees en clair resteraient apres la fin du fichier */
         a.len = got * c->block_size;
         a.crypto = f->key ? a.phys : 0;
         if (!e) e = phys_new(c, f, a.phys, got, x.stream);
