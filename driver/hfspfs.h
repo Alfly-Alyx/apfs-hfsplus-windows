@@ -87,7 +87,7 @@ typedef struct _HFSP_FCB {
     LONG Changes;                   /* change avec le contenu ou sa place : une compression en cours repart de zero */
     BOOLEAN Settle;                 /* valider comme si personne ne l'avait ouvert ; protege par Main */
     BOOLEAN PressDue;               /* a compresser ; protege par Vcb.Lock, garde le Fcb en memoire */
-    LONGLONG Quiet;                 /* heure de la derniere fermeture */
+    LONGLONG Quiet;                 /* heure ou un programme qui lisait ou ecrivait l'a ferme */
     BOOLEAN TimeSet;                /* date de modification choisie par un programme */
     BOOLEAN MapStale;
     BOOLEAN Copying;                /* copie vers le cache en cours ; protege par Main */
@@ -137,8 +137,6 @@ extern HFSP_GLOBAL Global;
 
 /* Une fonction qui garde ou transmet l'IRP rend HFSP_OWNED ; *Result est alors rendu tel quel. */
 #define HFSP_OWNED ((NTSTATUS)0xE0480001L)
-/* IoStatus.Information d'une ouverture refusee par STATUS_FILE_CORRUPT_ERROR : le contenu de ce fichier est en cause, pas le volume. */
-#define HFSP_CONTENT ((ULONG_PTR)0x48465350)
 /* Le volume demande une reparation. */
 #define HfspNeedsRepair(Vcb) (!(Vcb)->V.hands_off && !(Vcb)->BitLocker && ((Vcb)->Damaged || (Vcb)->V.damaged || (Vcb)->V.unclean))
 typedef struct { NTSTATUS Result; } HFSP_CTX;
@@ -207,7 +205,7 @@ VOID HfspFreshMap(PHFSP_FCB Fcb);
 NTSTATUS HfspPlain(PHFSP_FCB Fcb);      /* avant de changer le contenu ; Main tenu exclusif */
 NTSTATUS HfspOpenPack(PHFSP_FCB Fcb);
 NTSTATUS HfspCompression(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp);
-BOOLEAN HfspWantsPress(PHFSP_FCB Fcb);
+BOOLEAN HfspWantsPress(PHFSP_FCB Fcb, BOOLEAN Used);
 VOID HfspPressClosed(PHFSP_FCB Fcb);
 VOID HfspDropPress(PHFSP_FCB Fcb);
 NTSTATUS HfspStartPress(VOID);

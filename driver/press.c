@@ -165,12 +165,14 @@ static VOID Later(PHFSP_FCB Fcb)
     Fcb->Info.marked = FS_MARK_WANTED;
 }
 
-/* Vcb.Lock et Main tenus exclusifs, derniere fermeture. TRUE : l'appelant doit appeler HfspPressClosed une fois les verrous rendus. */
-BOOLEAN HfspWantsPress(PHFSP_FCB Fcb)
+/* Vcb.Lock et Main tenus exclusifs, derniere fermeture. Used : ce programme pouvait lire ou ecrire.
+ * TRUE : l'appelant doit appeler HfspPressClosed une fois les verrous rendus. */
+BOOLEAN HfspWantsPress(PHFSP_FCB Fcb, BOOLEAN Used)
 {
     PHFSP_VCB Vcb = Fcb->Vcb;
     LARGE_INTEGER Now;
     if (!MayPress(Fcb)) return FALSE;
+    if (Fcb->PressDue && !Used) return FALSE;       /* regarder ses attributs ne repousse pas la compression */
     KeQuerySystemTime(&Now);
     Fcb->Quiet = Now.QuadPart;
     if (Fcb->PressDue) return FALSE;

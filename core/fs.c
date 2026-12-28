@@ -600,16 +600,23 @@ static int pack_size(struct fs_vol *v, struct fs_info *i)
 {
     const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
     void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
+    const uint8_t *d;
     uint8_t *b;
     uint32_t len, method;
-    uint64_t size;
+    uint64_t size, bytes = 0, stream;
     int e;
-    if (v->type == FS_HFSP) i->alloc = (uint64_t)i->rsrc.blocks * v->block_size;
-    if (i->size) return HFSP_OK;
+    if (v->type == FS_HFSP) bytes = (uint64_t)i->rsrc.blocks * v->block_size;
+    else if (!apfs_xattr(&v->u.a, vol_of(v, i), i->id, "com.apple.ResourceFork", &d, &size, &stream))
+        bytes = (size + v->block_size - 1) / v->block_size * v->block_size;
+    i->alloc = bytes;
+    if (i->size && bytes) return HFSP_OK;
     b = ops->alloc(ctx, PACK_INSIDE_MAX);
     if (!b) return HFSP_E_NOMEM;
     e = fs_pack_attr(v, i, b, PACK_INSIDE_MAX, &len);
-    if (!e && !fs_pack_head(b, len, &method, &size)) i->size = size;
+    if (!e && !fs_pack_head(b, len, &method, &size)) {
+        if (!i->size) i->size = size;
+        if (!bytes) i->alloc = (len + 7) & ~7u;
+    }
     ops->free(ctx, b);
     return e == HFSP_E_NOMEM ? e : HFSP_OK;             /* sinon, c'est la lecture du contenu qui dira l'erreur */
 }
@@ -958,6 +965,7 @@ static int set_link(struct fs_vol *v, struct fs_info *i)
         i->size = i->alloc = 0;
         return HFSP_OK;
     }
+    if (i->kind == HFSP_FILE) i->marked = (uint8_t)fs_marked(v, i);
     if (i->kind != HFSP_SYMLINK) return HFSP_OK;
     t = ops->alloc(ctx, FS_LINK_MAX * sizeof(*t));
     if (!t) return HFSP_E_NOMEM;
@@ -975,7 +983,6 @@ int fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name,
               struct fs_info *out, uint16_t *real, uint16_t *real_len)
 {
     int e = v->broken ? HFSP_E_CORRUPT : v->shut ? v->shut : lookup(v, dir, name, len, out, real, real_len);
-    if (!e && out->kind == HFSP_FILE && !out->compressed) out->marked = (uint8_t)fs_marked(v, out);
     if (!e) e = set_link(v, out);
     return e;
 }

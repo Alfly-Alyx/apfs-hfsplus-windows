@@ -129,19 +129,11 @@ static VOID HfspTellDamage(PDEVICE_OBJECT Dev, PIO_STACK_LOCATION Sp)
     FsRtlNotifyVolumeEvent(Sp->FileObject, FSRTL_VOLUME_NEEDS_CHKDSK);
 }
 
-/* Une structure invalide, rencontree par n'importe quelle demande : le volume est a reparer. Le contenu d'un fichier compresse par
- * macOS n'en fait pas partie : la reparation ne le verifie pas, et la question reviendrait sans fin. */
-static VOID HfspNoteDamage(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
+/* Une structure invalide, rencontree par n'importe quelle demande : le volume est a reparer. */
+static VOID HfspNoteDamage(PDEVICE_OBJECT Dev, PIO_STACK_LOCATION Sp)
 {
     PHFSP_VCB Vcb = Dev->DeviceExtension;
-    PHFSP_FCB Fcb;
     if (Dev == Global.FsDevice || Sp->MajorFunction == IRP_MJ_PNP || Vcb->Magic != VCB_MAGIC) return;
-    if (Sp->MajorFunction == IRP_MJ_CREATE) {
-        if (Irp->IoStatus.Information == HFSP_CONTENT) return;
-    } else {
-        Fcb = Sp->FileObject ? Sp->FileObject->FsContext : NULL;
-        if (Fcb && Fcb->Kind == FcbFile && Fcb->Info.compressed) return;
-    }
     if (!InterlockedExchange(&Vcb->Damaged, 1)) DbgPrint("apfshfsd : volume abime, a reparer\n");
 }
 
@@ -211,7 +203,7 @@ static NTSTATUS NTAPI HfspDispatch(PDEVICE_OBJECT Dev, PIRP Irp)
     if (Status == HFSP_OWNED) {
         Status = Ctx.Result;
     } else {
-        if (Status == STATUS_FILE_CORRUPT_ERROR) HfspNoteDamage(Dev, Irp, Sp);
+        if (Status == STATUS_FILE_CORRUPT_ERROR) HfspNoteDamage(Dev, Sp);
         /* Avant de rendre la demande : son fichier ouvert garde le volume en memoire. */
         if (Top && Dev != Global.FsDevice && Sp->FileObject && Sp->MajorFunction != IRP_MJ_PNP && !(Irp->Flags & IRP_PAGING_IO) &&
             ((PHFSP_VCB)Dev->DeviceExtension)->Magic == VCB_MAGIC) HfspLogDamage(Dev->DeviceExtension);

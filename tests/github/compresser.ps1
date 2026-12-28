@@ -45,7 +45,7 @@ public static class Pr {
     public static string Egal(string f, byte[] a) { var b = File.ReadAllBytes(f); if (a.Length != b.Length) return "taille " + b.Length; for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return "different a " + i; return "egal"; }
     public static string Projete(string f) {
         var a = File.ReadAllBytes(f);
-        using (var m = MemoryMappedFile.CreateFromFile(f, FileMode.Open, null, 0, MemoryMappedFileAccess.ReadWrite)) using (var x = m.CreateViewAccessor()) {
+        using (var m = MemoryMappedFile.CreateFromFile(File.Open(f, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite), null, 0, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, false)) using (var x = m.CreateViewAccessor()) {
             for (int t = 0; t < 5; t++) { for (int p = t; p < a.Length; p += 9973) { a[p] = (byte)(t + 48); x.Write(p, a[p]); } if (t == 2) x.Flush(); string e = Mettre(f, 2); if (e != "fait") return e; }
         }
         return Egal(f, a);
@@ -86,7 +86,7 @@ function Formate($lettre, $fs) {
     [Fmt]::Faire((Get-ItemProperty "$cleVF\$fs").Library, "\??\${lettre}:", $fs, 'Presse')
 }
 function Rebrancher($n, $lettre, $fs) { Disque $n 'detach vdisk' | Out-Null; Start-Sleep 1; Disque $n 'attach vdisk' | Out-Null; for ($i = 0; $i -lt 40 -and -not (Test-Path "${lettre}:\"); $i++) { Start-Sleep -Milliseconds 250 }; if ($fs -eq 'APFSCRYPT') { [Cle]::Ouvrir("${lettre}:\", $mdp) | Out-Null } }
-function Sain($lettre) { for ($t = 0; $t -lt 8; $t++) { Lancer "$Kit\apfshfs-disk.exe" "${lettre}: /C"; if ($script:sortie -notmatch 'in use by a program') { break }; Start-Sleep 2 }; $script:code }
+function Sain($lettre) { for ($t = 0; $t -lt 8; $t++) { Lancer "$Kit\apfshfs-disk.exe" "${lettre}: /C" | Out-Null; if ($script:sortie -notmatch 'in use by a program') { break }; Start-Sleep 2 }; $script:code }
 function Compact($quoi) { $o = (compact.exe @quoi 2>&1 | Out-String) -replace "`0", '' -replace '\s+', ' '; $script:cc = $LASTEXITCODE; Note "   compact $quoi : code $script:cc : $($o.Substring([Math]::Max(0, $o.Length - 260)))"; $script:co = $o }
 
 $n = 0
@@ -127,7 +127,7 @@ foreach ($fs in 'APFS', 'HFS+', 'APFSCRYPT') {
     Voir 'trois programmes a la fois' { [Pr]::Ensemble($f, 12000) } 'egal'; $h[$f] = Hache $f
     [IO.File]::WriteAllText("$r\d\petit.log", 'remplace'); $h["$r\d\petit.log"] = Hache "$r\d\petit.log"
     Rename-Item "$r\d\64k.log" "$r\d\nom.log"; $h["$r\d\nom.log"] = $h["$r\d\64k.log"]; $h.Remove("$r\d\64k.log"); Voir 'renomme' { (Hache "$r\d\nom.log") -eq $h["$r\d\nom.log"] }
-    cmd /c "mklink /h `"$r\d\lien.log`" `"$r\d\64k1.log`"" | Out-Null; Compact @('/u', "$r\d\lien.log"); Compact @('/c', "$r\d\lien.log"); Voir 'lien physique' { "$([Pr]::Est("$r\d\64k1.log")) $((Hache "$r\d\lien.log") -eq $h["$r\d\64k1.log"])" } 'True True'
+    New-Item -ItemType HardLink "$r\d\lien.log" -Value "$r\d\64k1.log" | Out-Null; Compact @('/u', "$r\d\lien.log"); Compact @('/c', "$r\d\lien.log"); Voir 'lien physique' { "$([Pr]::Est("$r\d\64k1.log")) $((Hache "$r\d\lien.log") -eq $h["$r\d\64k1.log"])" } 'True True'
 
     Note '-- dossiers'
     New-Item -ItemType Directory "$r\auto" | Out-Null; Compact @('/c', "$r\auto"); Voir 'dossier marque' { [Pr]::Dit("$r\auto") }
@@ -171,7 +171,7 @@ function Appuyer($e) { $e.GetCurrentPattern([Windows.Automation.InvokePattern]::
 $sh.Namespace('P:\').ParseName('case.log').InvokeVerb('properties'); $f1 = Fenetre; Start-Sleep 1; Note "   $(Dire $f1)"
 $e = Trouver $f1 '^Advanced'; Voir 'bouton Avance' { [bool]$e }
 if ($e) {
-    [Ecran]::SetForegroundWindow($f1) | Out-Null; $e.SetFocus(); [Windows.Forms.SendKeys]::SendWait(' '); Start-Sleep 2; $f2 = Fenetre; Note "   $(Dire $f2)"; Photo 'avance'
+    [Ecran]::SetForegroundWindow($f1) | Out-Null; Start-Sleep 1; [Windows.Forms.SendKeys]::SendWait('%d'); Start-Sleep 2; $f2 = Fenetre; Note "   $(Dire $f2)"; Photo 'avance'
     $c = Trouver $f2 '^Compress contents'; Voir 'case Compresser presente et active' { $c.Current.IsEnabled }
     $c.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle(); Photo 'cochee'
     Appuyer (Trouver $f2 '^OK$'); Start-Sleep 1; Appuyer (Trouver $f1 '^OK$'); Start-Sleep 3; Photo 'apres'
