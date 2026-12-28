@@ -6,7 +6,7 @@ if ("$($pc.Manufacturer) $($pc.Model)" -notmatch 'Virtual|VMware|QEMU|KVM|innote
 $ErrorActionPreference = 'Continue'
 $utf8 = New-Object Text.UTF8Encoding($false); [Console]::OutputEncoding = $utf8
 $script:rate = 0
-$montre = [Diagnostics.Stopwatch]::StartNew()
+$montre = [Diagnostics.Stopwatch]::StartNew(); $debut = Get-Date
 function Note($m) { [Console]::WriteLine("$([int]$montre.Elapsed.TotalSeconds)s $m") }
 function Voir($quoi, [scriptblock]$b, $attendu = $true) {
     try { $r = & $b } catch { $r = "exception : $($_.Exception.Message)" }
@@ -325,11 +325,19 @@ foreach ($n in $nosFormats) {
 }
 "select vdisk file=C:\essai\format.vhdx`ndetach vdisk" | Set-Content C:\essai\d.txt -Encoding ascii
 diskpart /s C:\essai\d.txt | Out-Null
+Add-Type -Namespace N -Name Dos -MemberDefinition '[DllImport("kernel32", CharSet = CharSet.Unicode)] public static extern int QueryDosDeviceW(string n, System.Text.StringBuilder b, int m);'
+# Evenements 55 de ce volume dans le journal Systeme depuis $t, ecrits par le pilote.
+function Evenements($d, $t) {
+    $b = New-Object Text.StringBuilder 260; [N.Dos]::QueryDosDeviceW($d, $b, 260) | Out-Null; Start-Sleep 2
+    $e = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 55; StartTime = $t } -ErrorAction SilentlyContinue | Where-Object { @($_.Properties | ForEach-Object { "$($_.Value)" }) -contains "$b" })
+    $e | Select-Object -First 1 | ForEach-Object { Note "   $($_.ProviderName), niveau $($_.Level), $b : $($_.Message -replace '\s+', ' ')" }; $e.Count
+}
 Note '== volumes sains : rien a reparer'
+foreach ($d in 'P:', 'Q:', 'R:') { Voir "$d, aucun evenement 55 depuis le debut" { Evenements $d $debut } '0' }
 foreach ($d in 'P:', 'Q:', 'R:') { Voir "$d sain pour Windows" { [Trim]::Sale($d) } '0' }
 Note '== reparation de volumes abimes'
 tar -xf "$Kit\abime.tgz" -C C:\essai
-$deja = [IO.DriveInfo]::GetDrives().Name
+$deja = [IO.DriveInfo]::GetDrives().Name; $t = Get-Date
 "select vdisk file=C:\essai\abime.vhdx`nattach vdisk`nrescan" | Set-Content C:\essai\d.txt -Encoding ascii
 diskpart /s C:\essai\d.txt | Out-Null; Start-Sleep 4
 Add-Type @'
@@ -359,6 +367,7 @@ Voir 'lettres donnees aux volumes abimes' { $abimes.Count } 2
 foreach ($d in $abimes) {
     $vu = [Trim]::Sale($d); $nb = [Trim]::Alerte($d); Note "   $d au montage : $vu, evenements recus : $nb"
     if ($vu -eq '0') { Voir "degat de $d vu en cours d usage : Windows prevenu une fois" { $nb } '1' }
+    Voir "$d, un evenement 55 a son nom" { Evenements $d $t } '1'
     Note "   ouverture de $d : $(try { [IO.Directory]::GetFileSystemEntries("$d\").Count } catch { $_.Exception.InnerException.Message })"
     Note "   $d avant : $(@(Get-ChildItem "$d\" -Recurse -Force -ErrorAction SilentlyContinue).Count) elements"
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()      # un dossier illisible laisse PowerShell le garder ouvert
@@ -375,6 +384,7 @@ foreach ($d in $abimes) {
     Note "   $d apres : $n elements"; Voir "$d relu en entier" { $n -gt 100 -and $e.Count -eq 0 }
     Voir "$d repare, plus rien a annoncer" { [Trim]::Sale($d) } '0'
     Voir "$d accepte l ecriture" { [IO.File]::WriteAllText("$d\apres.txt", 'ok'); Get-Content "$d\apres.txt" } 'ok'
+    Voir "$d, pas d autre evenement 55 apres la reparation" { Evenements $d $t } '1'
 }
 Note '== fenetre de reparation de Windows'
 Vdisk 'abime.vhdx' 'detach vdisk'; Start-Sleep 1
@@ -421,6 +431,45 @@ foreach ($d in $abimes) {
     Lancer "$Kit\apfshfs-disk.exe" "$d /C"; Voir "$d sans anomalie apres la fenetre" { $script:code } 0
 }
 (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() }
+if (Test-Path "$Kit\volformat.txt") {       # version de VolFormat a essayer, compilee ici : rien de lui dans le kit
+    Note '== de l evenement a la reparation, avec la question de VolFormat'
+    git clone -q https://github.com/Alfly-Alyx/VolFormat C:\essai\vf 2>&1 | Out-Null; Push-Location C:\essai\vf
+    git checkout -q (Get-Content "$Kit\volformat.txt") 2>&1 | Out-Null; Set-Location repair
+    windres repair.rc -O coff C:\essai\r.o
+    gcc -municode -mwindows -static -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -o "$env:ProgramFiles\VolFormat\VolRepair.exe" repair.c C:\essai\r.o -lcomctl32 -lole32 -lshell32 -lwtsapi32 -luuid
+    schtasks /create /tn 'VolFormat\Repair' /xml task.xml /f | Out-Null; Pop-Location
+    Voir 'question de VolFormat installee' { "$(Test-Path "$env:ProgramFiles\VolFormat\VolRepair.exe") $((Get-ScheduledTask -TaskPath '\VolFormat\' -TaskName Repair).State)" } 'True Ready'
+    Add-Type -Namespace N -Name Poste -MemberDefinition '[DllImport("user32")] public static extern bool PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);'
+    function Attendre($d, $motif, $s = 25) {        # une fenetre qui nomme ce volume et contient ce texte
+        for ($i = 0; $i -lt 2 * $s; $i++) {
+            foreach ($w in $racine.FindAll('Children', $tout)) {
+                if ($w.Current.ClassName -notin '#32770', 'NativeHWNDHost') { continue }
+                $x = "$($w.Current.Name) | $(@($w.FindAll('Descendants', $tout) | ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ' | ')"
+                if ($x -like "*($d)*" -and $x -match $motif) { Note "   $((Get-Process -Id $w.Current.ProcessId).ProcessName) : $($x -replace '\s+', ' ')"; return $w }
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    function Appuyer($w, $nom) {
+        if ($w) { foreach ($e in $w.FindAll('Descendants', $tout)) { if ($e.Current.Name -match $nom -and $e.Current.NativeWindowHandle) { return [N.Poste]::PostMessage([IntPtr]$e.Current.NativeWindowHandle, 0xF5, [IntPtr]0, [IntPtr]0) } } }
+        $false
+    }
+    Vdisk 'abime.vhdx' 'detach vdisk'; Start-Sleep 1
+    tar -xf "$Kit\abime.tgz" -C C:\essai
+    $t = Get-Date; Vdisk 'abime.vhdx' 'attach vdisk'
+    foreach ($d in $abimes) {       # le premier est abime des le montage, le second se decouvre a la lecture
+        if ($d -ne $abimes[0]) { Start-Sleep 8; try { [IO.Directory]::GetFileSystemEntries("$d\", '*', 'AllDirectories') | Out-Null } catch { }; [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
+        $w = Attendre $d 'scan and fix|analyser et r'; Voir "$d, la question est posee" { [bool]$w }
+        Voir "$d, analyser et reparer" { Appuyer $w '^(Scan and fix|Analyser et)' }
+        $w = Attendre $d 'Repair drive|R.parer le'; Voir "$d, reparer le lecteur" { Appuyer $w '^(Repair drive|R.parer le)' }
+        $w = Attendre $d 'successfully|. .t. r.par'; Voir "$d, reparation annoncee" { [bool]$w }
+        Appuyer $w '^(Close|Fermer)' | Out-Null; Start-Sleep 2
+        Voir "$d n est plus a reparer" { [Trim]::Sale($d) } '0'
+        Lancer "$Kit\apfshfs-disk.exe" "$d /C"; Voir "$d sans anomalie" { $script:code } 0
+        Voir "$d, un seul evenement 55" { Evenements $d $t } '1'
+    }
+    schtasks /delete /tn 'VolFormat\Repair' /f | Out-Null
+}
 if (Test-Path "$Kit\instant.tgz") {
     Note '== reparation d un volume APFS qui a des instantanes'
     tar -xf "$Kit\instant.tgz" -C C:\essai
@@ -439,13 +488,14 @@ if (Test-Path "$Kit\instant.tgz") {
 if (Test-Path "$Kit\alertes.tgz") {
     Note '== trop abime pour etre ouvert, mal demonte sans journal, coupe pendant une ecriture'
     tar -xf "$Kit\alertes.tgz" -C C:\essai
-    Vdisk 'alertes.vhdx' 'attach vdisk'; Start-Sleep 4
+    $t = Get-Date; Vdisk 'alertes.vhdx' 'attach vdisk'; Start-Sleep 4
     $num = (Get-DiskImage C:\essai\alertes.vhdx).Number
     $l = @(Get-Partition -DiskNumber $num | Sort-Object Offset | ForEach-Object { "$($_.DriveLetter):" }); Note "   lettres : $l"
     function Ouvrir($d) { try { [IO.Directory]::GetFileSystemEntries("$d\").Count -gt 0 } catch { $e = $_.Exception; if ($e.InnerException) { $e = $e.InnerException }; "erreur $($e.HResult -band 0xffff)" } }
     Voir 'trop abime : erreur 1393' { Ouvrir $l[0] } 'erreur 1393'; Note "   demande sur ce volume : $([Trim]::Sale($l[0]))"
     Voir 'mal demonte sans journal : ouvert' { Ouvrir $l[1] }; Voir 'mal demonte sans journal : a reparer' { [Trim]::Sale($l[1]) } '1'
     Voir 'coupure rattrapee par le journal : ouvert' { Ouvrir $l[2] }; Voir 'coupure rattrapee par le journal : rien a reparer' { [Trim]::Sale($l[2]) } '0'
+    Voir 'evenements 55 : trop abime, mal demonte, coupure rattrapee' { ($l | ForEach-Object { Evenements $_ $t }) -join ' ' } '0 1 0'
     [GC]::Collect(); [GC]::WaitForPendingFinalizers()
     foreach ($d in $l[0], $l[1]) {
         Lancer "$Kit\apfshfs-disk.exe" "$d /F"; Voir "$d repare" { $script:code } 1
@@ -569,6 +619,7 @@ Voir 'desinstallation silencieuse' { $p.ExitCode } 0
 Voir 'fichiers retires' { (Get-ChildItem $prog -Force -ErrorAction SilentlyContinue).Name -join ' ' } 'Desinstaller.exe'
 Voir 'DLL retirees de System32' { ('uapfs', 'uhfs+', 'uhfs' | ForEach-Object { Test-Path "C:\Windows\System32\$_.dll" }) -join ' ' } 'False False False'
 Voir 'formats retires de VolFormat' { @(Get-ChildItem $cleVF -ErrorAction SilentlyContinue).Count } 0
+Voir 'texte des evenements retire' { Test-Path HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\System\apfshfsd } 'False'
 Voir 'inscriptions chkdsk retirees' { Test-Path HKLM:\SOFTWARE\VolFormat\Checkers } 'False'
 Voir 'VolFormat garde' { Test-Path "$env:ProgramFiles\VolFormat\VolFormat.exe" }
 Voir 'service retire (au redemarrage)' { $s = Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\apfshfsd -ErrorAction SilentlyContinue; -not $s -or $s.DeleteFlag -eq 1 }

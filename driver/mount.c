@@ -133,6 +133,7 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
     Dev->Flags &= ~DO_DEVICE_INITIALIZING;
     ExReleaseResourceLite(&Global.Lock);
 
+    HfspLogDamage(Vcb);
     ObDereferenceObject(Target);        /* celle prise par le gestionnaire d'E/S pour le montage */
     return STATUS_SUCCESS;
 }

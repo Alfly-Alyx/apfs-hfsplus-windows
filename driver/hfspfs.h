@@ -40,6 +40,7 @@ typedef struct _HFSP_VCB {
     LONG DirtyFiles;
     LONG Damaged;                   /* structure invalide rencontree depuis le montage ; voir aussi V.damaged et V.unclean */
     LONG Told;                      /* Windows est prevenu */
+    LONG Logged;                    /* evenement 55 ecrit */
     ULONG FlushPass;
     LONGLONG LastSync;
     BOOLEAN WriteProtected;
@@ -144,6 +145,9 @@ NTSTATUS HfspIoctl(PDEVICE_OBJECT Target, ULONG Code, PVOID In, ULONG InLen, PVO
 VOID HfspProbeDisk(PHFSP_VCB Vcb);
 NTSTATUS HfspForward(PDEVICE_OBJECT Target, PIRP Irp);
 NTSTATUS HfspMapUser(PIRP Irp, ULONG Len, LOCK_OPERATION Op, PVOID *Va);
+
+/* init.c */
+VOID HfspLogDamage(PHFSP_VCB Vcb);
 
 /* mount.c */
 NTSTATUS HfspFsControl(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp);

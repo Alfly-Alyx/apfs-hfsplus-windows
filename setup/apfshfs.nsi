@@ -9,6 +9,7 @@ Unicode true
 
 ; Pas de nom d'editeur (Publisher) : voulu.
 !define NOM     "APFS & HFS+ for Windows"
+!define JOURNAL "SYSTEM\CurrentControlSet\Services\EventLog\System\apfshfsd"
 !define CHKDSK  "Software\VolFormat\Checkers"
 
 !macro OPTIMISER FORMAT
@@ -143,6 +144,9 @@ Section
         DetailPrint "$(NoService)"
         SetErrorLevel 3
     ${EndIf}
+    ; Texte de l'evenement 55 (volume abime) dans l'Observateur d'evenements : celui de Windows.
+    WriteRegExpandStr HKLM "${JOURNAL}" "EventMessageFile" "%SystemRoot%\System32\IoLogMsg.dll"
+    WriteRegDWORD HKLM "${JOURNAL}" "TypesSupported" 7
     nsExec::ExecToLog '"$SYSDIR\sc.exe" query openhfsp'
     Pop $1
     ${If} $1 == 0                       ; jamais les deux pilotes a la fois
@@ -201,6 +205,7 @@ Section "Uninstall"
     Delete /REBOOTOK "$SYSDIR\uhfs+.dll"
     Delete /REBOOTOK "$SYSDIR\uhfs.dll"
     ${EnableX64FSRedirection}
+    DeleteRegKey HKLM "${JOURNAL}"
     DeleteRegKey HKLM "${CHKDSK}\APFS"
     DeleteRegKey HKLM "${CHKDSK}\HFS+"
     DeleteRegKey HKLM "${CHKDSK}\HFS"

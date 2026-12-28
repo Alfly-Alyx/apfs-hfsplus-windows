@@ -140,6 +140,48 @@ static VOID HfspNoteDamage(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (!InterlockedExchange(&Vcb->Damaged, 1)) DbgPrint("apfshfsd : volume abime, a reparer\n");
 }
 
+/* Journal des erreurs du noyau : absent des en-tetes de mingw-w64. */
+typedef struct {
+    UCHAR MajorFunctionCode, RetryCount;
+    USHORT DumpDataSize, NumberOfStrings, StringOffset, EventCategory;
+    NTSTATUS ErrorCode;
+    ULONG UniqueErrorValue;
+    NTSTATUS FinalStatus;
+    ULONG SequenceNumber, IoControlCode;
+    LARGE_INTEGER DeviceOffset;
+    ULONG DumpData[1];
+} LOG_PACKET;
+C_ASSERT(sizeof(LOG_PACKET) == 48);
+NTKERNELAPI PVOID NTAPI IoAllocateErrorLogEntry(PVOID IoObject, UCHAR EntrySize);
+NTKERNELAPI VOID NTAPI IoWriteErrorLogEntry(PVOID ElEntry);
+#define LOG_CORRUPT ((NTSTATUS)0xC0040037)      /* IO_FILE_SYSTEM_CORRUPT_WITH_NAME : evenement 55 du journal Systeme */
+
+/* Evenement 55, avec \Device\HarddiskVolumeN : une fois par montage, des que FSCTL_IS_VOLUME_DIRTY repond 1. La tache planifiee de
+ * VolFormat pose alors la question de la reparation. Un disque protege en ecriture ne peut pas etre repare : rien. */
+VOID HfspLogDamage(PHFSP_VCB Vcb)
+{
+    POBJECT_NAME_INFORMATION Name;
+    LOG_PACKET *Entry = NULL;
+    ULONG Size;
+    if (!HfspNeedsRepair(Vcb) || Vcb->Dead || Vcb->LockFile || Vcb->WriteProtected || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedExchange(&Vcb->Logged, 1)) return;
+    Name = HfspAlloc(512);
+    if (Name && NT_SUCCESS(ObQueryNameString(Vcb->Real, Name, 512, &Size))) {
+        Size = sizeof(*Entry) + Name->Name.Length + sizeof(WCHAR);
+        if (Size <= MAXUCHAR) Entry = IoAllocateErrorLogEntry(Global.FsDevice->DriverObject, (UCHAR)Size);
+        if (Entry) {
+            RtlZeroMemory(Entry, Size);
+            Entry->ErrorCode = LOG_CORRUPT;
+            Entry->FinalStatus = STATUS_DISK_CORRUPT_ERROR;
+            Entry->NumberOfStrings = 1;
+            Entry->StringOffset = sizeof(*Entry);
+            RtlCopyMemory(Entry + 1, Name->Name.Buffer, Name->Name.Length);
+            IoWriteErrorLogEntry(Entry);
+        }
+    }
+    if (Name) HfspFree(Name);
+}
+
 static NTSTATUS NTAPI HfspDispatch(PDEVICE_OBJECT Dev, PIRP Irp)
 {
     NTSTATUS Status;
@@ -165,6 +207,9 @@ static NTSTATUS NTAPI HfspDispatch(PDEVICE_OBJECT Dev, PIRP Irp)
         Status = Ctx.Result;
     } else {
         if (Status == STATUS_FILE_CORRUPT_ERROR) HfspNoteDamage(Dev, Irp, Sp);
+        /* Avant de rendre la demande : son fichier ouvert garde le volume en memoire. */
+        if (Top && Dev != Global.FsDevice && Sp->FileObject && Sp->MajorFunction != IRP_MJ_PNP && !(Irp->Flags & IRP_PAGING_IO) &&
+            ((PHFSP_VCB)Dev->DeviceExtension)->Magic == VCB_MAGIC) HfspLogDamage(Dev->DeviceExtension);
         if (NT_ERROR(Status)) Irp->IoStatus.Information = 0;
         Irp->IoStatus.Status = Status;
         IoCompleteRequest(Irp, NT_SUCCESS(Status) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);

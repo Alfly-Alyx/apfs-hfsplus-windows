@@ -13,6 +13,8 @@ if [ "$VOLFORMAT" ]; then
   x86_64-w64-mingw32-gcc -shared -O2 -s -static -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -o "$K/uraw.dll" \
     "$VOLFORMAT/chkdsk/uraw.c" "$VOLFORMAT/chkdsk/signature.c" "$VOLFORMAT/chkdsk/uraw.def"
 fi
+# REPARATION=commit de VolFormat : la machine d'essai compile sa question de reparation et l'essaie. Rien de lui n'est dans le kit.
+rm -f "$K/volformat.txt"; if [ "$REPARATION" ]; then echo "$REPARATION" > "$K/volformat.txt"; fi
 # Essai seulement : installateur d'avant le changement de nom (ANCIEN=fichier), dont le nouveau doit retirer le pilote. Son
 # pilote n'est pas signe, donc pas charge : le cas d'un ancien pilote en service demande un redemarrage, que cet essai n'a pas.
 rm -f "$K/ancien.exe"; if [ "$ANCIEN" ]; then cp "$ANCIEN" "$K/ancien.exe"; fi

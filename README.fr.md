@@ -42,6 +42,8 @@ Ce module est dans les sources de VolFormat, pas encore dans une version publié
 ### Fenêtre de réparation
 Quand un volume est abîmé, Windows peut proposer « Analyser et réparer », puis « Réparer ce lecteur », comme pour ses propres formats. Il demande
 l'état du volume au driver, puis charge « U » + le nom du système de fichiers + « .dll » depuis System32 : l'installateur y place donc les trois DLL.
+Le driver écrit aussi l'évènement 55 dans le journal Système, une fois par montage. VolFormat s'en servira pour poser la question quand Windows ne la
+pose pas ; pas encore dans une version publiée.
 
 L'installateur inscrit aussi `apfshfs-disk.exe` pour le futur `defrag.com` commun de VolFormat, en option (brouillon, pas encore publié).
 
