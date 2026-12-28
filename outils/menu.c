@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * apfshfs-menu.dll : « Deverrouiller » et « Verrouiller » dans le clic droit d'un lecteur, dans l'Explorateur.
+ * apfshfs-menu.dll : « Deverrouiller », « Verrouiller » et « Chiffrer » dans le clic droit d'un lecteur, dans l'Explorateur.
  *
- * Les entrees n'apparaissent que sur un volume chiffre que ce driver sait ouvrir. Le mot de passe est demande par la fenetre de
+ * « Chiffrer » n'apparait que sur un volume APFS sans chiffrement, et lance apfshfs-disk en administrateur. Les autres n'apparaissent
+ * que sur un volume chiffre que ce driver sait ouvrir. Le mot de passe est demande par la fenetre de
  * Windows et donne au driver, qui seul s'en sert (driver/demandes.h). Il n'est jamais enregistre. Pas besoin d'etre administrateur.
  * L'attente se fait dans un fil a part : l'Explorateur continue pendant ce temps.
  */
@@ -21,8 +22,8 @@ static const CLSID MenuClass = { 0x5d1c0f6b, 0x8a3e, 0x4c57, { 0x9b, 0x1d, 0x2e,
 static HINSTANCE Module;
 static LONG Objects;                /* objets, verrous de fabrique et fils en route : la DLL reste chargee */
 
-enum { UNLOCK, LOCK, VERBS };
-static const char *const Verbs[VERBS] = { "apfshfs.unlock", "apfshfs.lock" };
+enum { UNLOCK, LOCK, ENCRYPT, PROGRESS, VERBS };
+static const char *const Verbs[VERBS] = { "apfshfs.unlock", "apfshfs.lock", "apfshfs.encrypt", "apfshfs.encrypting" };
 
 /* ---- le driver ---------------------------------------------------------- */
 
@@ -33,21 +34,28 @@ static HANDLE OpenRoot(WCHAR Letter, DWORD Access)
     return CreateFileW(Root, Access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 }
 
-static BOOL IsOurs(WCHAR Letter, HFSP_STATE *State)
+/* May : ENCRYPT, PROGRESS ou VERBS (ni l'un ni l'autre). */
+static BOOL IsOurs(WCHAR Letter, HFSP_STATE *State, int *May)
 {
     WCHAR Root[] = L"?:\\", Fs[16];
     HANDLE h;
-    DWORD n;
+    DWORD n, Flags;
+    HFSP_PROGRESS p;
     BOOL Ok;
     UINT Type;
     Root[0] = Letter;
     Type = GetDriveTypeW(Root);
     if (Type != DRIVE_FIXED && Type != DRIVE_REMOVABLE) return FALSE;
     /* Une demande propre a ce driver ne doit pas partir vers un autre. */
-    if (!GetVolumeInformationW(Root, NULL, 0, NULL, NULL, NULL, Fs, ARRAYSIZE(Fs)) || (wcscmp(Fs, L"APFS") && wcscmp(Fs, L"HFS+"))) return FALSE;
+    if (!GetVolumeInformationW(Root, NULL, 0, NULL, NULL, &Flags, Fs, ARRAYSIZE(Fs)) || (wcscmp(Fs, L"APFS") && wcscmp(Fs, L"HFS+"))) return FALSE;
     h = OpenRoot(Letter, FILE_READ_ATTRIBUTES);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     Ok = DeviceIoControl(h, FSCTL_HFSP_STATE, NULL, 0, State, sizeof(*State), &n, NULL) && n == sizeof(*State);
+    *May = VERBS;
+    if (Ok && !State->Locked && DeviceIoControl(h, FSCTL_HFSP_ENCRYPTING, NULL, 0, &p, sizeof(p), &n, NULL) && n == sizeof(p)) {
+        if (p.Volume) *May = PROGRESS;
+        else if (p.Volumes == 1 && !State->Unlocked && !(Flags & FILE_READ_ONLY_VOLUME)) *May = ENCRYPT;
+    }
     CloseHandle(h);
     return Ok;
 }
@@ -111,11 +119,31 @@ static void Failed(const WORK *w, PCWSTR Title, DWORD rc)
     MessageBoxW(w->Window, Text, Title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 }
 
+/* apfshfs-disk X: /ENCRYPT, a cote de cette DLL. Lancer demande d'etre administrateur, regarder non. */
+static void Encrypt(const WORK *w)
+{
+    WCHAR Path[MAX_PATH], Line[20], Title[80];
+    SHELLEXECUTEINFOW x;
+    PWSTR Name;
+    DWORD n = GetModuleFileNameW(Module, Path, ARRAYSIZE(Path)), rc = ERROR_FILE_NOT_FOUND;
+    _snwprintf(Title, ARRAYSIZE(Title), T(L"Chiffrer %lc:", L"Encrypt %lc:"), w->Letter);
+    if (n && n < ARRAYSIZE(Path) && (Name = wcsrchr(Path, L'\\')) != NULL && Name + 18 < Path + ARRAYSIZE(Path)) {
+        wcscpy(Name + 1, L"apfshfs-disk.exe");
+        _snwprintf(Line, ARRAYSIZE(Line), L"%lc: /ENCRYPT", w->Letter);
+        ZeroMemory(&x, sizeof(x));
+        x.cbSize = sizeof(x); x.hwnd = w->Window; x.lpVerb = w->Verb == ENCRYPT ? L"runas" : L"open"; x.lpFile = Path; x.lpParameters = Line; x.nShow = SW_SHOWNORMAL;
+        x.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        rc = ShellExecuteExW(&x) ? ERROR_SUCCESS : GetLastError();
+    }
+    if (rc && rc != ERROR_CANCELLED) Failed(w, Title, rc);
+}
+
 static void Run(const WORK *w)
 {
     WCHAR Title[80], Root[] = L"?:\\", Label[256], Name[270];
     PASSWORD p;
     DWORD rc, Error = 0;
+    if (w->Verb == ENCRYPT || w->Verb == PROGRESS) { Encrypt(w); return; }
     if (w->Verb == LOCK) {
         _snwprintf(Title, ARRAYSIZE(Title), T(L"Verrouiller %lc:", L"Lock %lc:"), w->Letter);
         rc = Lock(w->Letter);
@@ -201,10 +229,13 @@ static HRESULT STDMETHODCALLTYPE QueryMenu(IContextMenu *p, HMENU Menu, UINT At,
 {
     HANDLER *h = FromMenu(p);
     HFSP_STATE State;
+    int May;
     h->Count = 0;
-    if ((Flags & (CMF_DEFAULTONLY | CMF_VERBSONLY)) || Last < First + VERBS || !IsOurs(h->Letter, &State)) return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
+    if ((Flags & (CMF_DEFAULTONLY | CMF_VERBSONLY)) || Last < First + VERBS || !IsOurs(h->Letter, &State, &May)) return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
     if (State.Locked && InsertMenuW(Menu, At, MF_BYPOSITION | MF_STRING, First, T(L"Déverrouiller...", L"Unlock..."))) { h->Shown[h->Count++] = UNLOCK; At++; }
-    if (State.Unlocked && InsertMenuW(Menu, At, MF_BYPOSITION | MF_STRING, First + (UINT)h->Count, T(L"Verrouiller", L"Lock"))) h->Shown[h->Count++] = LOCK;
+    if (State.Unlocked && InsertMenuW(Menu, At, MF_BYPOSITION | MF_STRING, First + (UINT)h->Count, T(L"Verrouiller", L"Lock"))) { h->Shown[h->Count++] = LOCK; At++; }
+    if (May != VERBS && InsertMenuW(Menu, At, MF_BYPOSITION | MF_STRING, First + (UINT)h->Count, May == ENCRYPT ? T(L"Chiffrer...", L"Encrypt...") : T(L"Chiffrement en cours...", L"Encryption in progress...")))
+        h->Shown[h->Count++] = May;
     return MAKE_HRESULT(SEVERITY_SUCCESS, 0, h->Count);
 }
 static HRESULT STDMETHODCALLTYPE Invoke(IContextMenu *p, CMINVOKECOMMANDINFO *c)

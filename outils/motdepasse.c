@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "motdepasse.h"
+#include "textes.h"
 #include <wincred.h>
 #include <objbase.h>
 
@@ -30,4 +31,23 @@ DWORD AskPassword(HWND Parent, PCWSTR Title, PCWSTR Text, PCWSTR Name, DWORD Err
     }
     SecureZeroMemory(Secret, sizeof(Secret));
     return rc;
+}
+
+DWORD NewPassword(HWND Parent, PCWSTR Title, PCWSTR Name, PASSWORD *Out)
+{
+    PASSWORD Again;
+    DWORD rc, Error = 0;
+    BOOL Same = FALSE;
+    while (!Same) {
+        rc = AskPassword(Parent, Title, Error ? T(L"Les deux saisies étaient différentes ou vides. Choisissez le mot de passe du volume.", L"The two entries were different or empty. Choose the password of the volume.") :
+            T(L"Choisissez le mot de passe du volume. S'il est perdu, le contenu l'est aussi.", L"Choose the password of the volume. If it is lost, so are the contents."), Name, 0, Out);
+        if (rc) return rc;
+        Error = 1;
+        if (!Out->Length) continue;
+        rc = AskPassword(Parent, Title, T(L"Saisissez une seconde fois le même mot de passe.", L"Enter the same password a second time."), Name, 0, &Again);
+        Same = !rc && Again.Length == Out->Length && !memcmp(Again.Text, Out->Text, Again.Length);
+        SecureZeroMemory(&Again, sizeof(Again));
+        if (rc) { SecureZeroMemory(Out, sizeof(*Out)); return rc; }
+    }
+    return ERROR_SUCCESS;
 }

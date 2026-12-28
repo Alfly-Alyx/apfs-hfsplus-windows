@@ -125,7 +125,7 @@ NTSTATUS HfspEncrypt(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     LUID Manage = RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE);
     if (!b || In < sizeof(*b)) return STATUS_INVALID_PARAMETER;
     Volume = b->Volume;
-    if (((PHFSP_FCB)Sp->FileObject->FsContext)->Kind != FcbVolume || !Volume || !b->Size || b->Size > PASSWORD_MAX || b->Size > In - sizeof(*b))
+    if (((PHFSP_FCB)Sp->FileObject->FsContext)->Kind != FcbVolume || !b->Size || b->Size > PASSWORD_MAX || b->Size > In - sizeof(*b))
         Status = STATUS_INVALID_PARAMETER;
     else if (!SeSinglePrivilegeCheck(Manage, Irp->RequestorMode)) Status = STATUS_PRIVILEGE_NOT_HELD;
     else if (!(Spare = HfspAlloc(HFSP_SPARE))) Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -135,10 +135,11 @@ NTSTATUS HfspEncrypt(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
         else if (!Vcb->V.writable) Status = STATUS_MEDIA_WRITE_PROTECTED;
         else {
             int e;
+            if (!Volume && Vcb->V.type == FS_APFS && fs_volumes(&Vcb->V) == 1) Volume = 1;
             if (!Vcb->Spare) { Vcb->Spare = Spare; Spare = NULL; }      /* avant la premiere ecriture chiffree */
             /* Les cartes deja lues restent justes : elles disent que ces donnees sont en clair, et rien n'est encore deplace. */
             HfspMetaEnter(Vcb);
-            e = fs_convert_start(&Vcb->V, Volume, (const uint8_t *)(b + 1), b->Size, (const struct apfs_seed *)b->Seed);
+            e = !Volume ? HFSP_E_UNSUPPORTED : fs_convert_start(&Vcb->V, Volume, (const uint8_t *)(b + 1), b->Size, (const struct apfs_seed *)b->Seed);
             HfspMetaLeave(Vcb);
             Status = HfspStatus(e);
             Vcb->Converting = STATUS_SUCCESS;
@@ -158,6 +159,7 @@ NTSTATUS HfspEncrypting(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Sp->Parameters.FileSystemControl.OutputBufferLength < sizeof(r)) return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(&r, sizeof(r));
     ExAcquireResourceSharedLite(&Vcb->Lock, TRUE);
+    if (!Vcb->Dead && Vcb->V.type == FS_APFS) r.Volumes = fs_volumes(&Vcb->V);
     if (Vcb->Dead) Status = STATUS_VOLUME_DISMOUNTED;
     else if ((r.Volume = fs_converting(&Vcb->V)) != 0) {
         int Phase;

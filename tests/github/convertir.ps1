@@ -1,6 +1,7 @@
 ﻿# Chiffrer un volume APFS qui a deja un contenu, pendant qu'on s'en sert : fichiers ouverts, ecritures, verrouillage, debranchement en route, puis controle.
 param([string]$Kit)
 . "$Kit\commun.ps1"
+. "$Kit\fenetres.ps1"
 trap { Voir "erreur du script : $_" { $false }; continue }
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -111,8 +112,25 @@ Voir 'fini' { [Conv]::Etat('Q:') -match '^0 ' }; Voir 'contenu a la fin' { (Faux
 Lancer "$Kit\apfshfs-disk.exe" 'Q: /C'; Voir 'sain' { $script:code } 0; Voir 'aucune trace en clair' { [Conv]::Traces('Q:', $marque) } 0
 Disque 'q' 'detach vdisk' | Out-Null
 
-Note '== disques pour macOS : fini, et arrete en route'
 $mdp = 'essai-seulement'
+Note '== clic droit, Chiffrer'
+@('create vdisk file=C:\essai\m.vhdx maximum=420 type=expandable', 'attach vdisk', 'create partition primary size=400', 'assign letter=M') | Set-Content C:\essai\d.txt -Encoding ascii
+diskpart /s C:\essai\d.txt | Out-Null; Start-Sleep 1; [Fmt]::Faire($dll, '\??\M:', 'APFS', 1) | Out-Null;
+$h = @{}; 1..30 | ForEach-Object { Ecrire "M:\$_.bin" 9000000 (9000 + $_) }; $sh = New-Object -ComObject Shell.Application
+function Clics($d) { @($sh.Namespace(17).ParseName("$d\").Verbs() | ForEach-Object { $_.Name -replace '&', '' } | Where-Object { $_ -match '^(Lock|Unlock\.\.\.|Encrypt)' }) -join ',' }
+Voir 'M: chiffrer seulement' { Clics 'M:' } 'Encrypt...'; Voir 'C: aucune entree' { Clics 'C:' } ''
+$v = $sh.Namespace(17).ParseName('M:\').Verbs() | Where-Object { ($_.Name -replace '&', '') -match '^Encrypt' } | Select-Object -First 1; if ($v) { $v.DoIt() }
+Note "   $(Saisir $mdp 'chiffrer1')"; Note "   $(Saisir 'different' 'chiffrer2')"; Voir 'pas encore commence' { [Conv]::Etat('M:') -match '^0 ' }
+$t2 = Saisir $mdp 'chiffrer3'; Note "   $t2"; Voir 'la fenetre dit que les saisies different' { $t2 -match 'different' }; Note "   $(Saisir $mdp 'chiffrer4')"
+Start-Sleep 1; Photo 'chiffrer5'; Note "   $([Conv]::Etat('M:')), menu : $(Clics 'M:')"
+Lancer "$Kit\apfshfs-disk.exe" 'M: /ENCRYPT'; Voir 'avancement par la commande' { $script:code } 0
+for ($k = 0; $k -lt 90 -and [Conv]::Etat('M:') -notmatch '^0 '; $k++) { Start-Sleep 1 }; Start-Sleep 2; Photo 'chiffrer6'
+Voir 'fini' { "$([Conv]::Etat('M:') -match '^0 ') $([Cle]::Etat('M:')) $(Clics 'M:')" } 'True 0 1 Lock'; Voir 'contenu' { (Faux) -replace '^\d+ ' } 0
+Get-Process apfshfs-disk -ErrorAction SilentlyContinue | Stop-Process
+Voir 'verrouiller' { for ($i = 0; $i -lt 10; $i++) { $r = [Cle]::Fermer('M:'); if ($r -ne 'erreur 5') { break }; Start-Sleep -Milliseconds 300 }; $r } 'fait'
+Voir 'mot de passe tape dans la fenetre' { [Cle]::Ouvrir('M:\', $mdp) } 'fait'; Voir 'contenu relu' { (Faux) -replace '^\d+ ' } 0; Disque 'm' 'detach vdisk' | Out-Null
+
+Note '== disques pour macOS : fini, et arrete en route'
 foreach ($i in 1, 2) {
     @("create vdisk file=C:\essai\mac$i.vhdx maximum=62 type=expandable", 'attach vdisk', 'create partition primary size=60', 'assign letter=T') | Set-Content C:\essai\d.txt -Encoding ascii
     diskpart /s C:\essai\d.txt | Out-Null; Start-Sleep 1; [Fmt]::Faire($dll, '\??\T:', 'APFS', 1) | Out-Null; New-Item -ItemType Directory 'T:\d' | Out-Null
@@ -124,7 +142,7 @@ foreach ($i in 1, 2) {
     Disque "mac$i" 'detach vdisk' | Out-Null
 }
 Note "ecrans bleus : $(@(Get-ChildItem C:\Windows\MEMORY.DMP, C:\Windows\Minidump -ErrorAction SilentlyContinue).Count)"
-Set-Location C:\essai; tar -czf retour.tgz mac1.vhdx mac2.vhdx mac1.txt mac2.txt
+Set-Location C:\essai; tar -czf retour.tgz mac1.vhdx mac2.vhdx mac1.txt mac2.txt $(Get-ChildItem *.png | ForEach-Object Name)
 '<<<DISQUE'; [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\essai\retour.tgz'), 'InsertLineBreaks'); 'DISQUE>>>'
 Note "FIN : $script:rate echec(s)"
 exit [Math]::Min($script:rate, 1)

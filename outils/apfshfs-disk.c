@@ -3,6 +3,7 @@
  * Entretien des volumes APFS, HFS+ et HFS : apfshfs-disk X: [/A | /D | /L | /C | /F] [/V]
  * Sans option : TRIM sur un SSD, defragmentation sur un disque a plateaux, comme "defrag /O".
  * /C verifie le volume, /F le repare. Autres lettres : celles de la commande defrag de Windows.
+ * /ENCRYPT chiffre un volume APFS qui a deja un contenu, ou montre ou en est ce chiffrement.
  * Codes de retour, a ne pas changer (d'autres programmes s'y fient) :
  *   0 fait, ou rien a faire ; 1 fait : anomalies toutes corrigees, ou quelques fichiers en erreur ;
  *   2 pas un volume APFS, HFS+ ou HFS, rien n'a ete ecrit ; 3 pas fait, ou pas fini ;
@@ -13,10 +14,12 @@
 #include <winioctl.h>
 #include <initguid.h>
 #include <taskschd.h>
+#include <bcrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include "../driver/demandes.h"
+#include "motdepasse.h"
 #include "verifier.h"
 #include "textes.h"
 
@@ -363,12 +366,105 @@ static int Automatic(void)
     return Worst;
 }
 
+/* ---- chiffrer un volume APFS qui a deja un contenu ----------------------- */
+
+static BOOL Encrypting(const wchar_t *Root, HFSP_PROGRESS *p)
+{
+    wchar_t Path[16];
+    DWORD n, rc = 0;
+    HANDLE h;
+    swprintf(Path, 16, L"%ls\\", Root);
+    h = CreateFileW(Path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    if (!DeviceIoControl(h, FSCTL_HFSP_ENCRYPTING, NULL, 0, p, sizeof(*p), &n, NULL)) rc = GetLastError();
+    CloseHandle(h);
+    SetLastError(rc);
+    return !rc;
+}
+
+static DWORD StartEncrypting(const wchar_t *Volume, const PASSWORD *Secret)
+{
+    struct { HFSP_ENCRYPT Head; BYTE Text[PASSWORD_BYTES]; } Ask;
+    DWORD n, rc = 0;
+    HANDLE h;
+    ZeroMemory(&Ask, sizeof(Ask));
+    if (BCryptGenRandom(NULL, Ask.Head.Seed, sizeof(Ask.Head.Seed), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) return ERROR_GEN_FAILURE;
+    Ask.Head.Size = Secret->Length;
+    CopyMemory(Ask.Text, Secret->Text, Secret->Length);
+    (void)Privilege(L"SeManageVolumePrivilege");
+    h = CreateFileW(Volume, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) rc = GetLastError();
+    else {
+        if (!DeviceIoControl(h, FSCTL_HFSP_ENCRYPT, &Ask, sizeof(Ask.Head) + Secret->Length, NULL, 0, &n, NULL)) rc = GetLastError();
+        CloseHandle(h);
+    }
+    SecureZeroMemory(&Ask, sizeof(Ask));
+    return rc;
+}
+
+/* Le chiffrement se fait dans le driver : fermer cette fenetre n'arrete rien. */
+static int Encrypt(const wchar_t *Name, const wchar_t *Volume, const wchar_t *Root)
+{
+    HFSP_PROGRESS p;
+    PASSWORD Secret;
+    wchar_t Title[80];
+    DWORD rc, Mode;
+    BOOL Screen = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &Mode);
+    if (!Encrypting(Root, &p)) {
+        rc = GetLastError();
+        if (rc == ERROR_FILE_ENCRYPTED) { fwprintf(stderr, T(L"%ls est verrouille : deverrouillez-le d'abord.\n", L"%ls is locked: unlock it first.\n"), Name); return 3; }
+        if (rc != ERROR_INVALID_FUNCTION && rc != ERROR_INVALID_PARAMETER && rc != ERROR_NOT_SUPPORTED) return Stop(Name, rc);
+        p.Volumes = 0;
+    }
+    if (!p.Volumes) { fwprintf(stderr, T(L"%ls n'est pas un volume APFS. Rien n'a ete ecrit.\n", L"%ls is not an APFS volume. Nothing was written.\n"), Name); return 2; }
+    if (!p.Volume) {
+        wprintf(T(L"Le volume %ls va etre chiffre avec un mot de passe. Il reste utilisable pendant ce temps.\n"
+                  L"Avant la fin, aucun Mac ne peut ouvrir ce disque. Il peut etre ejecte : le chiffrement reprendra ici, une fois le disque deverrouille.\n",
+                  L"The volume %ls will be encrypted with a password. It stays usable meanwhile.\n"
+                  L"Until this is finished, no Mac can open this disk. It can be ejected: encryption resumes here, once the disk is unlocked.\n"), Name);
+        fflush(stdout);
+        swprintf(Title, 80, T(L"Chiffrer %ls", L"Encrypt %ls"), Name);
+        rc = NewPassword(GetConsoleWindow(), Title, Name, &Secret);
+        if (!rc) rc = StartEncrypting(Volume, &Secret);
+        SecureZeroMemory(&Secret, sizeof(Secret));
+        if (rc == ERROR_CANCELLED) { wprintf(T(L"Annule. Rien n'a ete ecrit.\n", L"Cancelled. Nothing was written.\n")); return 3; }
+        if (rc == ERROR_NOT_SUPPORTED) {
+            fwprintf(stderr, T(L"%ls ne peut pas etre chiffre ici : il a des instantanes, plusieurs volumes, ou un volume deja chiffre. Rien n'a ete ecrit.\n",
+                               L"%ls can't be encrypted here: it has snapshots, several volumes, or a volume already encrypted. Nothing was written.\n"), Name);
+            return 3;
+        }
+        if (rc) return Stop(Name, rc);
+        wprintf(T(L"Le mot de passe protege maintenant le volume. Vous pouvez fermer cette fenetre : le chiffrement continue.\n",
+                  L"The password now protects the volume. You can close this window: encryption goes on.\n"));
+    }
+    for (;;) {
+        if (!Encrypting(Root, &p)) return Stop(Name, GetLastError());
+        if (!p.Volume) break;
+        if (p.Total) wprintf(p.Error == (LONG)0xC000007F ? T(L"\r%ls : %3u %%, attend de l'espace libre  ", L"\r%ls: %3u %%, waiting for free space  ") :
+                             p.Phase ? T(L"\r%ls : %3u %%  ", L"\r%ls: %3u %%  ") : L"\r%ls : %3u %%  ",
+                             p.Phase ? T(L"Effacement des anciennes donnees de l'espace libre", L"Erasing old data in the free space") : T(L"Chiffrement", L"Encryption"), (unsigned)(p.Done * 100 / p.Total));
+        if (!Screen) { wprintf(L"\n"); return 0; }     /* dans un fichier : ou en est-on, sans attendre */
+        fflush(stdout);
+        Sleep(1000);
+    }
+    wprintf(T(L"\nLe volume est chiffre en entier.\n", L"\nThe whole volume is encrypted.\n"));
+    return 0;
+}
+
 int wmain(int c, wchar_t **v)
 {
     wchar_t Volume[] = L"\\\\.\\X:", Root[] = L"\\\\?\\X:", Mode = 0;
     int i;
     SetErrorMode(SEM_FAILCRITICALERRORS);                           /* lecteur vide : pas de fenetre */
     if (c == 2 && !_wcsicmp(v[1], L"/AUTO")) return Automatic();
+    if (c == 3 && iswalpha(v[1][0]) && v[1][1] == L':' && (!v[1][2] || !wcscmp(v[1] + 2, L"\\")) && !_wcsicmp(v[2], L"/ENCRYPT")) {
+        DWORD Alone;
+        Volume[4] = Root[4] = v[1][0];
+        i = Encrypt(v[1], Volume, Root);
+        /* Lance par le clic droit : laisser lire avant que la fenetre se ferme. */
+        if (GetConsoleProcessList(&Alone, 1) == 1) { wprintf(T(L"Appuyez sur Entree pour fermer.\n", L"Press Enter to close.\n")); (void)getwchar(); }
+        return i;
+    }
     if (c < 2 || !iswalpha(v[1][0]) || v[1][1] != L':' || (v[1][2] && wcscmp(v[1] + 2, L"\\"))) goto usage;
     for (i = 2; i < c; i++) {
         wchar_t o = (v[i][0] == L'/' || v[i][0] == L'-') && !v[i][2] ? (wchar_t)towupper(v[i][1]) : 0;
@@ -384,10 +480,12 @@ usage:
     fwprintf(stderr, T(L"apfshfs-disk X: [/A | /D | /L | /C | /F] [/V]\n  /A analyse, /D defragmente, /L signale l'espace libre (TRIM)\n"
                      L"  /C verifie sans rien ecrire, /F repare\n"
                      L"  sans option : TRIM sur un SSD, defragmentation sur un disque a plateaux\n"
+                     L"apfshfs-disk X: /ENCRYPT : chiffre avec un mot de passe un volume APFS qui a deja un contenu, ou montre ou en est ce chiffrement\n"
                      L"apfshfs-disk /AUTO : tous les volumes APFS, HFS+ et HFS, selon les regles et les reglages de l'optimisation planifiee de Windows\n",
                      L"apfshfs-disk X: [/A | /D | /L | /C | /F] [/V]\n  /A analyses, /D defragments, /L reports the free space (TRIM)\n"
                      L"  /C checks without writing anything, /F repairs\n"
                      L"  no option: TRIM on an SSD, defragmentation on a hard disk\n"
+                     L"apfshfs-disk X: /ENCRYPT: encrypts an APFS volume that already has contents with a password, or shows the progress\n"
                      L"apfshfs-disk /AUTO: all APFS, HFS+ and HFS volumes, with the rules and settings of the scheduled optimization of Windows\n"));
     return 87;
 }

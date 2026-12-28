@@ -30,27 +30,6 @@ static BOOL CALLBACK Progress(PVOID Context, ULONG Percent)
     return TRUE;
 }
 
-/* Deux saisies identiques. Rend ERROR_CANCELLED si la personne renonce. */
-static DWORD NewPassword(PCWSTR Name, PASSWORD *Out)
-{
-    PCWSTR Title = T(L"Nouveau volume APFS chiffré", L"New encrypted APFS volume");
-    PASSWORD Again;
-    DWORD rc, Error = 0;
-    BOOL Same = FALSE;
-    while (!Same) {
-        rc = AskPassword(GetConsoleWindow(), Title, Error ? T(L"Les deux saisies étaient différentes ou vides. Choisissez le mot de passe du volume.", L"The two entries were different or empty. Choose the password of the volume.") :
-            T(L"Choisissez le mot de passe du volume. S'il est perdu, le contenu l'est aussi.", L"Choose the password of the volume. If it is lost, so are the contents."), Name, 0, Out);
-        if (rc) return rc;
-        Error = 1;
-        if (!Out->Length) continue;
-        rc = AskPassword(GetConsoleWindow(), Title, T(L"Saisissez une seconde fois le même mot de passe.", L"Enter the same password a second time."), Name, 0, &Again);
-        Same = !rc && Again.Length == Out->Length && !memcmp(Again.Text, Out->Text, Again.Length);
-        SecureZeroMemory(&Again, sizeof(Again));
-        if (rc) return rc;
-    }
-    return ERROR_SUCCESS;
-}
-
 /* Ce que la fenetre montre : la lettre du lecteur plutot que \\?\Volume{...}. Vrai si le volume est protege par BitLocker
  * et que la place de ses zones n'est pas connue. */
 static BOOL Look(PCWSTR Volume, PWSTR Name, DWORD Max)
@@ -114,7 +93,7 @@ BOOL WINAPI FormatEx(DSTRING *Volume, PVOID Message, FORMAT_OPTIONS *Options, UL
         if (Options->Flags & OPTION_DISMOUNT) r.Flags |= VOLFMT_FORCE;
         if (Options->Label && Options->Label->String) r.Label = Options->Label->String;
     }
-    rc = Look(Path, Name, ARRAYSIZE(Name)) ? (DWORD)FORMAT_E_BITLOCKER : NewPassword(Name, &p);
+    rc = Look(Path, Name, ARRAYSIZE(Name)) ? (DWORD)FORMAT_E_BITLOCKER : NewPassword(GetConsoleWindow(), T(L"Nouveau volume APFS chiffré", L"New encrypted APFS volume"), Name, &p);
     if (!rc) {
         Secret.Length = p.Length;
         rc = FormatRun(&r, &Secret);
