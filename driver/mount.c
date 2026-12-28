@@ -81,7 +81,7 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
         e = fs_mount_part(&Vcb->V, &HfspOps, Vcb, Vcb->Size, PartType(Target));
         if (!e) {
             Vcb->WriteProtected = !NT_SUCCESS(HfspIoctl(Target, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0));
-            if (HfspUnderBitLocker(Target)) Vcb->BitLocker = Vcb->WriteProtected = TRUE;
+            HfspProbeBitLocker(Vcb);
             HfspProbeDisk(Vcb);
             HfspBeginWrites(Vcb);
         }

@@ -45,7 +45,9 @@ typedef struct _HFSP_VCB {
     LONG Logged;                    /* evenement 55 ecrit */
     ULONG FlushPass;
     LONGLONG LastSync;
-    BOOLEAN BitLocker;              /* rien a ecrire, rien a annoncer : voir is_bitlocker */
+    BOOLEAN BitLocker;              /* sous BitLocker, sans fichier qui tienne ses zones : rien a ecrire, rien a annoncer */
+    ULONG ZoneCount;                /* zones de BitLocker, ou jamais rien n'est ecrit */
+    struct fs_zone Zones[BITLOCKER_ZONES];
     BOOLEAN Closing;                /* derniere vidange faite ou en cours : plus d'ecriture directe dans le cache ; Vcb.Lock exclusif */
     BOOLEAN WriteProtected;
     BOOLEAN Trim;                   /* le disque connait TRIM, et Windows l'autorise */
@@ -151,6 +153,9 @@ NTSTATUS HfspDiskOpen(PHFSP_VCB Vcb, const struct xts_key *Key, uint64_t Unit, U
 NTSTATUS HfspDiskSeal(PHFSP_VCB Vcb, const struct xts_key *Key, uint64_t Unit, ULONGLONG Disk, const UCHAR *Va, ULONG Len);
 NTSTATUS HfspIoctl(PDEVICE_OBJECT Target, ULONG Code, PVOID In, ULONG InLen, PVOID Out, ULONG OutLen);
 VOID HfspProbeDisk(PHFSP_VCB Vcb);
+VOID HfspProbeBitLocker(PHFSP_VCB Vcb);
+/* Ces octets touchent-ils une zone de BitLocker ? Le fichier qui les tient l'empeche deja : dernier rempart, car l'ecriture y serait perdue. */
+#define HfspReserved(Vcb, Off, Len) ((Vcb)->ZoneCount && zones_touch((Vcb)->Zones, (Vcb)->ZoneCount, (Off), (Len)))
 NTSTATUS HfspForward(PDEVICE_OBJECT Target, PIRP Irp);
 NTSTATUS HfspMapUser(PIRP Irp, ULONG Len, LOCK_OPERATION Op, PVOID *Va);
 
@@ -159,7 +164,6 @@ VOID HfspLogDamage(PHFSP_VCB Vcb);
 
 /* mount.c */
 NTSTATUS HfspFsControl(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp);
-BOOLEAN HfspUnderBitLocker(PDEVICE_OBJECT Target);
 VOID HfspPurge(PHFSP_VCB Vcb);
 VOID HfspKill(PHFSP_VCB Vcb, BOOLEAN Swap);
 VOID HfspScan(VOID);

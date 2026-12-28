@@ -3,6 +3,7 @@
 #ifndef HFSP_FORMAT_H
 #define HFSP_FORMAT_H
 #include "hfsp.h"
+#include "bitlocker.h"
 
 struct hfsfmt_ops {
     /* off et len sont multiples de la taille de secteur. */
@@ -22,6 +23,9 @@ struct hfsfmt_opts {
     uint8_t journaled;          /* HFS+ seulement */
     uint32_t now_gmt, now_local;/* secondes depuis 1904 */
     uint8_t uuid[8];            /* aleatoire */
+    /* Zones ou rien ne doit etre ecrit (BitLocker) : notees occupees, sans etre a personne jusqu'a fs_guard_make. */
+    const struct fs_zone *avoid;
+    uint32_t navoid;
 };
 
 /* L'en-tete principal est ecrit en dernier : un formatage interrompu laisse un

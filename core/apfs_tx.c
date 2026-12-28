@@ -302,6 +302,19 @@ found:
     return e;
 }
 
+int ap_all_used(struct apfs_ct *c, uint64_t start, uint64_t len)
+{
+    struct apfs_w *w = c->w;
+    if (!start || start >= c->blocks || len > c->blocks - start) return 0;
+    for (; len; start++, len--) {
+        struct ap_chunk *k = &w->chunk[start / w->bpc];
+        int e = ap_chunk_load(c, k);
+        if (e) return e;
+        if (!bit(k, (uint32_t)(start % w->bpc))) return 0;
+    }
+    return 1;
+}
+
 int ap_free(struct apfs_ct *c, struct apfs_fs *f, uint64_t start, uint64_t len)
 {
     struct apfs_w *w = c->w;

@@ -190,6 +190,8 @@ int  hfsp_remove(struct hfsp_vol *v, uint32_t parent, const uint16_t *name, uint
 int  hfsp_rename(struct hfsp_vol *v, uint32_t parent, const uint16_t *name, uint32_t len,
                  uint32_t to, const uint16_t *nname, uint32_t nlen, int replace);
 int  hfsp_reserve(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t bytes, struct hfsp_info *out);
+/* Comme apfs_place. */
+int  hfsp_place(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint32_t start, uint32_t count, struct hfsp_info *out);
 /* Change la taille et rend les blocs au-dela. Les blocs doivent deja exister. */
 int  hfsp_set_size(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t size, struct hfsp_info *out);
 /* Change la taille sans rendre les blocs reserves. */

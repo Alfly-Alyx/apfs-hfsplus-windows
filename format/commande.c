@@ -51,17 +51,20 @@ static DWORD NewPassword(PCWSTR Name, PASSWORD *Out)
     return ERROR_SUCCESS;
 }
 
-/* Ce que la fenetre montre : la lettre du lecteur plutot que \\?\Volume{...}. Vrai si le volume est protege par BitLocker. */
+/* Ce que la fenetre montre : la lettre du lecteur plutot que \\?\Volume{...}. Vrai si le volume est protege par BitLocker
+ * et que la place de ses zones n'est pas connue. */
 static BOOL Look(PCWSTR Volume, PWSTR Name, DWORD Max)
 {
     WCHAR Path[MAX_PATH], Root[] = L"A:\\", Same[60];
+    struct fs_zone Zones[BITLOCKER_ZONES];
+    DWORD Count;
     BOOL Locked = FALSE;
     size_t n;
     HANDLE h;
     Name[0] = 0;
     if (!DevicePath(Volume, Path, ARRAYSIZE(Path))) return FALSE;
     h = CreateFileW(Path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (h != INVALID_HANDLE_VALUE) { Locked = UnderBitLocker(h); CloseHandle(h); }
+    if (h != INVALID_HANDLE_VALUE) { Locked = BitLockerZones(h, Zones, &Count) && !Count; CloseHandle(h); }
     n = wcslen(Path);
     _snwprintf(Name, Max, L"%ls", wcsncmp(Path, L"\\\\?\\", 4) ? Path : Path + 4);
     Name[Max - 1] = 0;

@@ -6,6 +6,7 @@
  * une coupure rejoue le debut, puis un sous-ensemble au hasard des secteurs
  * ecrits depuis le dernier flush. Le volume remonte doit alors montrer
  * exactement l'etat d'une validation, celle d'avant ou celle en cours.
+ * ZONES : zones.h, sur une image de formater_image faite avec les memes.
  * MDP=motdepasse : deverrouille d'abord le volume VOLUME (image d'essai).
  * L'image est reecrite a la fin ; IMAGE.coupN pour les coupures (fsck a part).
  */
@@ -15,6 +16,7 @@
 #include "../core/fs.h"
 
 #include "instantane.h"
+#include "zones.h"
 static uint8_t *photo[20]; static int nphoto;
 static uint32_t numero = 1;        /* VOLUME=n : volume du conteneur APFS ou ecrire */
 static uint8_t *disk, *base0; static uint64_t size; static uint32_t sec = 512;
@@ -36,6 +38,7 @@ static int wt(void *c, uint64_t o, const void *b, uint32_t n)
 {
     (void)c;
     if (o % sec || n % sec || !n || o > size || n > size - o) { fprintf(stderr, "ecriture invalide %llu+%u\n", (unsigned long long)o, n); exit(3); }
+    zones_hors(o, n, "ecriture");
     if (fail_after >= 0 && !fail_after--) { fail_after = 0; return HFSP_E_IO; }
     memcpy(disk + o, b, n); addw(o, b, n); return 0;
 }
@@ -50,6 +53,7 @@ static void ds(void *c, const struct hfsp_span *s, uint32_t n)
     for (; n--; s++) {
         uint8_t *g;
         if (s->off % sec || s->len % sec || !s->len || s->off > size || s->len > size - s->off) { fprintf(stderr, "TRIM invalide\n"); exit(3); }
+        zones_hors(s->off, s->len, "TRIM");
         g = malloc(s->len); memset(g, 0xa5, s->len);
         memcpy(disk + s->off, g, s->len); addw(s->off, g, (uint32_t)s->len);
         ntrim += s->len; free(g);
@@ -95,7 +99,21 @@ static int mount_(void)
     const char *mdp = getenv("MDP");
     int e = fs_mount(&vol, &ops, NULL, size);
     if (!e && mdp) e = fs_unlock(&vol, numero, (const uint8_t *)mdp, (uint32_t)strlen(mdp));
+    if (!e && nzone && (e = fs_guard_check(&vol, zone, nzone))) DIE("zones de BitLocker decouvertes : %d", e);
     return e;
+}
+/* Le fichier qui tient les zones ne se laisse ni changer, ni remplacer, ni oublier. */
+static void tenir(void)
+{
+    static const uint16_t g[] = { '.','b','i','t','l','o','c','k','e','r','-','r','e','s','e','r','v','e' }, x[] = { 'x', 'q' };
+    struct hfsp_gather h; struct fs_info i, o; uint64_t t; memset(&h, 0, sizeof(h));
+    if (fs_lookup(&vol, D(2), g, 18, &i, NULL, NULL) || !i.locked || !i.invisible || fs_can_write(&vol, &i)) DIE("fichier des zones mal protege");
+    if (fs_create(&vol, D(2), x, 2, 0, &o)) DIE("tenir : creation");
+#define NON(q) if ((q) != HFSP_E_READONLY) DIE("permis : %s", #q)
+    NON(fs_remove(&vol, D(2), g, 18)); NON(fs_rename(&vol, D(2), g, 18, D(2), x, 1, 1)); NON(fs_rename(&vol, D(2), x, 2, D(2), g, 18, 1));
+    NON(fs_link(&vol, D(2), g, 18, D(2), x, 1)); NON(fs_set_size(&vol, &i, 0, 0)); NON(fs_reserve(&vol, &i, i.alloc + 1)); NON(fs_gather(&vol, &i, &h));
+    NON(fs_own(&vol, &i, 0, i.size)); NON(fs_set_info(&vol, &i, HFSP_SET_LOCKED)); NON(fs_make_link(&vol, D(2), g, 18, 0, x, 1, FS_TO_HERE, &o));
+    if (fs_remove(&vol, D(2), x, 2) || fs_trim(&vol, &t) || fs_guard_check(&vol, zone, nzone)) DIE("tenir : fin");
 }
 /* Donnees d'un fichier : n octets a off, lus en d. b doit pouvoir contenir la fin du dernier secteur. */
 static void rdd(struct fs_vol *v, const struct fs_map *map, uint64_t off, uint64_t d, void *b, uint32_t n)
@@ -270,7 +288,7 @@ static int compare(struct fs_vol *v, const struct obj *o, int n, int say)
         if (o[i].dir) {
             memset(&p, 0, sizeof(p));
             while (!(e = fs_readdir(v, D(o[i].cnid), &p, nm, &l, &inf))) {
-                if (i == 0 && l >= 8 && nm[0] == '.' && nm[1] == 'j') continue;
+                if (i == 0 && l >= 8 && nm[0] == '.' && (nm[1] == 'j' || (nzone && nm[1] == 'b' && l == 18))) continue;
                 seen++;
             }
             if (e != HFSP_E_END) { bad++; if (say) fprintf(stderr, "liste %d\n", e); }
@@ -332,8 +350,10 @@ int main(int c, char **v)
     rs = strtoull(v[2], NULL, 10) * 77777 + 5; ops_n = atol(v[3]); cuts = atol(v[4]); if (c > 5) close_ = atoi(v[5]);
     if (getenv("SECTEUR")) sec = (uint32_t)atoi(getenv("SECTEUR"));
     if (getenv("VOLUME")) numero = (uint32_t)atoi(getenv("VOLUME"));
+    zones_lire();
     if ((e = mount_())) DIE("montage %d", e);
     if ((e = fs_rw_begin(&vol, sec, 134435288000000000ull, 3600))) DIE("ouverture en ecriture %d", e);
+    if (nzone) tenir();
     if (ops_n == 1) {                           /* un seul parcours, en supprimant ce qui est rendu ; et le nom du volume */
         static const uint16_t l[] = { 'N', 'o', 'u', 'v', 0xe9 };
         struct fs_pos p; struct fs_info i; uint16_t nm[HFSP_NAME_MAX], ln; int k = 0, d = 0;

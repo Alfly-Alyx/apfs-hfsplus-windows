@@ -2,11 +2,13 @@
 /*
  * Verification et reparation APFS sur une image, et coupures pendant la reparation.
  *   verifier_apfs IMAGE [r [COUPURES [GRAINE]]]        meme emploi que verifier_image
+ * ZONES (zones.h) : comme sous BitLocker ; sans le fichier qui prend ces zones, la reparation est refusee (code 4).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../core/apfs_check.h"
+#include "zones.h"
 const char *__asan_default_options(void); const char *__asan_default_options(void) { return "detect_leaks=0"; }
 static const struct apfs_check_key *keys; static uint32_t nkeys;
 static uint8_t *d; static uint64_t sz, wrote; static int rep;
@@ -15,7 +17,7 @@ static void add(uint64_t o, const void *b, uint32_t n)
 { if (nw == cw) { cw = cw ? cw * 2 : 4096; wl = realloc(wl, cw * sizeof *wl); } wl[nw].o = o; wl[nw].n = n; wl[nw].d = n ? malloc(n) : 0; if (n) memcpy(wl[nw].d, b, n); nw++; }
 static int rd(void *c, uint64_t o, void *b, uint32_t n) { (void)c; if (o > sz || n > sz - o) return HFSP_E_IO; memcpy(b, d + o, n); return 0; }
 static int wt(void *c, uint64_t o, const void *b, uint32_t n)
-{ (void)c; if (!rep || o % 512 || n % 512 || o > sz || n > sz - o) { printf("ECRITURE INVALIDE\n"); exit(3); } memcpy(d + o, b, n); add(o, b, n); wrote += n; return 0; }
+{ (void)c; if (!rep || o % 512 || n % 512 || o > sz || n > sz - o) { printf("ECRITURE INVALIDE\n"); exit(3); } zones_hors(o, n, "reparation"); memcpy(d + o, b, n); add(o, b, n); wrote += n; return 0; }
 static int fl(void *c) { (void)c; add(0, 0, 0); return 0; }
 static void *al(void *c, size_t n) { (void)c; return malloc(n); }
 static void fr(void *c, void *p) { (void)c; free(p); }
@@ -30,6 +32,7 @@ int main(int a, char **v)
     fseek(f, 0, SEEK_END); sz = ftell(f); rewind(f); d = malloc(sz); b0 = malloc(sz);
     if (fread(d, 1, sz, f) != sz) return 9;
     fclose(f); memcpy(b0, d, sz);
+    zones_lire();
     if (getenv("CLE")) {            /* CLE=mot de passe : le volume chiffre est controle et repare aussi */
         static struct apfs_check_key ring[100]; static struct apfs_ct c; uint32_t j;
         if (!apfs_mount(&c, &ops, 0, sz)) {
@@ -42,8 +45,15 @@ int main(int a, char **v)
     }
     r.keys = keys; r.nkeys = nkeys;
     rep = a > 2 && v[2][0] == 'r'; r.repair = rep; r.sector = 512; r.now = 1800000000000000000ll; r.say = say;
+    if (nzone && rep && zones_tenues(&ops, sz, getenv("CLE"))) {        /* illisible avant : essai en memoire, comme l'utilitaire */
+        r.say_ctx = d; e = apfs_check(&ops, 0, sz, &r);
+        if (e || (e = zones_tenues(&ops, sz, getenv("CLE")))) { printf("refus, zones non tenues : %d\n", e); return 4; }
+        printf("  essai en memoire\n"); memcpy(d, b0, sz); nw = 0; wrote = 0;
+        memset(&r, 0, sizeof r); r.keys = keys; r.nkeys = nkeys; r.repair = 1; r.sector = 512; r.now = 1800000000000000000ll; r.say = say;
+    }
     e = apfs_check(&ops, 0, sz, &r);
     printf("%s : e=%d trouve %u reste %u ; %u fichiers %u dossiers ; %llu ecrits\n", v[1], e, r.found, r.left, r.files, r.folders, (unsigned long long)wrote);
+    if (nzone && rep && !e && (i = zones_tenues(&ops, sz, getenv("CLE")))) { printf("ZONES PERDUES %d\n", i); return 5; }
     if (rep) { snprintf(n, 300, "%s.rep", v[1]); f = fopen(n, "wb"); fwrite(d, 1, sz, f); fclose(f); }
     if (k && nw) {
         struct wr *L = wl; size_t N = nw, j; uint32_t F = r.files, D = r.folders;
@@ -57,6 +67,7 @@ int main(int a, char **v)
             wl = 0; nw = cw = 0;
             memset(&r, 0, sizeof r); r.keys = keys; r.nkeys = nkeys; r.repair = 1; r.sector = 512; r.now = 1800000000000000000ll; r.say = say; r.say_ctx = d;
             e = apfs_check(&ops, 0, sz, &r);
+            if (!e && nzone) e = zones_tenues(&ops, sz, getenv("CLE"));
             if (e || r.left || r.files < F || r.folders < D) { badc++; printf("COUPURE %zu/%zu : e=%d reste %u fichiers %u/%u dossiers %u/%u\n", cut, N, e, r.left, r.files, F, r.folders, D); }
             for (j = 0; j < nw; j++) free(wl[j].d);
             free(wl);

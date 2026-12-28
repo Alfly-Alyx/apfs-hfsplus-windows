@@ -67,8 +67,7 @@ static void set_bits(uint8_t *map, uint64_t from, uint64_t n)
 }
 
 /* Ecrit une carte de bits de `bytes` octets ou seules les plages donnees sont occupees. */
-struct range { uint64_t start, count; };
-static int put_bitmap(struct out *w, uint64_t off, uint64_t bytes, const struct range *r, uint32_t nr)
+static int put_bitmap(struct out *w, uint64_t off, uint64_t bytes, const struct fs_zone *r, uint32_t nr)
 {
     uint64_t pos;
     uint32_t i;
@@ -78,7 +77,7 @@ static int put_bitmap(struct out *w, uint64_t off, uint64_t bytes, const struct 
         uint64_t lo = pos * 8, hi = lo + (uint64_t)n * 8;
         memset(w->buf, 0, n);
         for (i = 0; i < nr; i++) {
-            uint64_t a = r[i].start > lo ? r[i].start : lo, b = r[i].start + r[i].count;
+            uint64_t a = r[i].off > lo ? r[i].off : lo, b = r[i].off + r[i].len;
             if (b > hi) b = hi;
             if (a < b) set_bits(w->buf, a - lo, b - a);
         }
@@ -167,6 +166,13 @@ static void leaf_end(struct leaf *l, const uint8_t *end)
     p16(l->n + 10, l->recs);
 }
 
+/* Premiere place de count blocs a partir de next, hors des zones a eviter. */
+static uint64_t place(const struct fs_zone *avoid, uint32_t na, uint64_t next, uint64_t count)
+{
+    for (; na--; avoid++) if (next < avoid->off + avoid->len && avoid->off < next + count) next = avoid->off + avoid->len;
+    return next;
+}
+
 /* ---- HFS+ ------------------------------------------------------------- */
 
 struct file { uint32_t start, blocks, clump; uint64_t size; };
@@ -240,11 +246,11 @@ int hfsp_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opt
     static const uint16_t def[] = { 'S','a','n','s',' ','t','i','t','r','e' };
     struct out w = { ops, ctx, o, NULL };
     struct file alloc, ext, cat, attr, jib = {0}, jrn = {0};
-    struct range used[4];
+    struct fs_zone used[BITLOCKER_ZONES + 8], avoid[BITLOCKER_ZONES];
     struct tree te, tc, ta;
     struct leaf l;
     uint16_t name[HFSP_NAME_MAX + 3], jn[24];
-    uint32_t bs = o->block_size, total, next, len, nu, tail = 0, i;
+    uint32_t bs = o->block_size, total, next, len, nu = 0, na = 0, tail = 0, i;
     uint64_t t, sys;
     uint8_t *leaf = NULL, h[512], *p;
     int e;
@@ -266,9 +272,17 @@ int hfsp_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opt
     else e = hfsp_name_to_disk(def, sizeof(def) / 2, name, &len);
     if (e || !len || len > HFSP_NAME_MAX) return HFSP_E_INVAL;
 
-    /* Plan : en-tete, carte, journal, extents, attributs, catalogue, contigus. */
+    if (o->navoid && !(na = zones_blocks(o->avoid, o->navoid, 0, bs, total, avoid))) return HFSP_E_UNSUPPORTED;
+
+    /* Plan : en-tete, carte, journal, extents, attributs, catalogue, contigus sauf la ou une zone est a eviter. */
     next = (1536 + bs - 1) / bs;
+    if (na && avoid[0].off < next) return HFSP_E_UNSUPPORTED;
+    used[nu].off = 0; used[nu++].len = next;
 #define PLACE(f, bytes, cl) do { uint64_t b_ = up((bytes), bs); (f).size = b_; (f).blocks = (uint32_t)(b_ / bs); \
+        b_ = place(avoid, na, next, (f).blocks); \
+        if (b_ + (f).blocks > total) return HFSP_E_UNSUPPORTED; \
+        next = (uint32_t)b_; \
+        used[nu].off = next; used[nu++].len = (f).blocks; \
         (f).start = next; (f).clump = (uint32_t)(cl); next += (f).blocks; } while (0)
     PLACE(alloc, ((uint64_t)total + 7) / 8, 0);
     alloc.clump = (uint32_t)(alloc.size > 0x40000000u ? 0x40000000u : alloc.size);
@@ -291,11 +305,12 @@ int hfsp_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opt
     tc.compare = o->case_sensitive ? 0xbc : 0;
     te.clump = ext.clump; ta.clump = attr.clump; tc.clump = cat.clump;
 
-    used[0].start = 0; used[0].count = next; nu = 1;
     t = (o->size - 1024) / bs;                  /* blocs de l'en-tete alternatif et de la reserve */
     if (t >= total) t = total - 1;              /* fsck attend toujours le dernier bloc occupe */
-    used[1].start = t; used[1].count = tail = (uint32_t)(total - t); nu = 2;
-    if ((uint64_t)next + tail + 16 > total) return HFSP_E_UNSUPPORTED;
+    used[nu].off = t; used[nu++].len = tail = (uint32_t)(total - t);
+    if ((uint64_t)next + tail + 16 > total || (na && avoid[na - 1].off + avoid[na - 1].len > t)) return HFSP_E_UNSUPPORTED;
+    for (i = 0; i < na; i++) used[nu++] = avoid[i];
+    for (i = 0, t = total; i < nu; i++) t -= used[i].len;       /* blocs libres */
 
     w.buf = ops->alloc(ctx, CHUNK);
     leaf = ops->alloc(ctx, tc.node_size);
@@ -355,7 +370,7 @@ int hfsp_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opt
     p32(h + 32, o->journaled ? 2 : 0);
     p32(h + 40, bs);
     p32(h + 44, total);
-    p32(h + 48, total - next - tail);
+    p32(h + 48, (uint32_t)t);
     p32(h + 52, next);
     p32(h + 56, 65536);
     p32(h + 60, 65536);
@@ -411,9 +426,9 @@ int hfs_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opts
     struct out w = { ops, ctx, o, NULL };
     struct tree te, tc;
     struct leaf l;
-    struct range used[1];
+    struct fs_zone used[2 + BITLOCKER_ZONES];
     uint8_t label[28], leaf[512], h[512], *p;
-    uint32_t len, i, abs, start, n, xb, cb;
+    uint32_t len, i, abs, start, n, xb, cb, xs, cs, na = 0, taken;
     uint64_t sectors = o->size / 512, clump, v;
     int e;
 
@@ -441,6 +456,13 @@ int hfs_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opts
     clump = up(clamp(o->size / 128, 4 * 512, 8 * MB), abs);
     xb = cb = (uint32_t)(clump / abs);
     if (xb + cb + 4 > n) return HFSP_E_UNSUPPORTED;
+    if (o->navoid && !(na = zones_blocks(o->avoid, o->navoid, (uint64_t)start * 512, abs, n - 1, used + 2))) return HFSP_E_UNSUPPORTED;
+    xs = (uint32_t)place(used + 2, na, 0, xb);
+    cs = (uint32_t)place(used + 2, na, (uint64_t)xs + xb, cb);
+    if ((uint64_t)cs + cb + 4 > n) return HFSP_E_UNSUPPORTED;
+    used[0].off = xs; used[0].len = xb;
+    used[1].off = cs; used[1].len = cb;
+    for (i = 0, taken = 0; i < 2 + na; i++) taken += (uint32_t)used[i].len;
     te.node_size = tc.node_size = 512;
     te.nodes = tc.nodes = (uint32_t)(clump / 512);
     te.max_key = 7; tc.max_key = 37;
@@ -451,9 +473,8 @@ int hfs_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opts
     w.buf = ops->alloc(ctx, CHUNK);
     if (!w.buf) return HFSP_E_NOMEM;
     e = wipe(&w);
-    used[0].start = 0; used[0].count = xb + cb;
-    if (!e) e = put_bitmap(&w, 3 * 512, (uint64_t)(start - 3) * 512, used, 1);
-    if (!e) e = put_tree(&w, (uint64_t)start * 512, &te, NULL);
+    if (!e) e = put_bitmap(&w, 3 * 512, (uint64_t)(start - 3) * 512, used, 2 + na);
+    if (!e) e = put_tree(&w, (uint64_t)start * 512 + (uint64_t)xs * abs, &te, NULL);
 
     leaf_begin(&l, leaf, 512);
     p = leaf_pos(&l);                           /* dossier racine : cle (1, nom) */
@@ -475,7 +496,7 @@ int hfs_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opts
     memcpy(p + 14, label, len + 1);
     leaf_end(&l, p + 46);
     tc.recs = (uint16_t)l.recs;
-    if (!e) e = put_tree(&w, (uint64_t)start * 512 + clump, &tc, leaf);
+    if (!e) e = put_tree(&w, (uint64_t)start * 512 + (uint64_t)cs * abs, &tc, leaf);
 
     memset(h, 0, sizeof(h));
     memcpy(h, "BD", 2);
@@ -483,22 +504,22 @@ int hfs_format(const struct hfsfmt_ops *ops, void *ctx, const struct hfsfmt_opts
     p32(h + 6, o->now_local);
     p16(h + 10, 0x100);                         /* demonte proprement */
     p16(h + 14, 3);
-    p16(h + 16, xb + cb);
+    p16(h + 16, cs + cb);
     p16(h + 18, n);
     p32(h + 20, abs);
     p32(h + 24, abs * 4 > MB ? abs : abs * 4);
     p16(h + 28, start);
     p32(h + 30, 16);
-    p16(h + 34, n - xb - cb);
+    p16(h + 34, n - taken);
     memcpy(h + 36, label, 28);
     p32(h + 70, 1);
     p32(h + 74, (uint32_t)clump);
     p32(h + 78, (uint32_t)clump);
     p32(h + 130, (uint32_t)clump);
-    p16(h + 134, 0);
+    p16(h + 134, xs);
     p16(h + 136, xb);
     p32(h + 146, (uint32_t)clump);
-    p16(h + 150, xb);
+    p16(h + 150, cs);
     p16(h + 152, cb);
     if (!e) e = commit(&w, h);
     ops->free(ctx, w.buf);

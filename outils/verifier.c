@@ -12,6 +12,7 @@
 #include "../core/apfs_check.h"
 #include "../core/recognize.h"
 #include "../core/cs.h"
+#include "../core/fs.h"
 #include "../driver/demandes.h"
 
 #define BUFFER (256u * 1024)
@@ -20,9 +21,66 @@ typedef struct {
     HANDLE Handle;
     ULONGLONG Size, At;         /* At : place de ce que contient Buffer */
     DWORD Sector, Have, Error;
-    BOOL Write;
+    BOOL Write, Trial;          /* Trial : essai, les secteurs ecrits restent en memoire */
     BYTE *Buffer;
+    struct kept **Kept;         /* table de hachage de KEPT entrees, pendant un essai */
+    DWORD KeptBytes;
+    struct fs_zone Zones[BITLOCKER_ZONES];      /* jamais rien n'y est ecrit */
+    DWORD ZoneCount;
 } DISK;
+
+#define KEPT (1u << 16)
+#define KEPT_MAX (512u << 20)
+struct kept { struct kept *Next; ULONGLONG At; BYTE Data[]; };
+
+static struct kept **Find(DISK *d, ULONGLONG At)
+{
+    struct kept **k = &d->Kept[At / d->Sector % KEPT];
+    while (*k && (*k)->At != At) k = &(*k)->Next;
+    return k;
+}
+
+/* Recopie par-dessus une lecture ce qu'un essai a ecrit. */
+static void Overlay(DISK *d, ULONGLONG Off, BYTE *p, DWORD Len)
+{
+    while (Len) {
+        DWORD Skip = (DWORD)(Off % d->Sector), n = d->Sector - Skip;
+        struct kept *k = *Find(d, Off - Skip);
+        if (n > Len) n = Len;
+        if (k) CopyMemory(p, k->Data + Skip, n);
+        p += n; Off += n; Len -= n;
+    }
+}
+
+static int Keep(DISK *d, ULONGLONG Off, const BYTE *p, DWORD Len)
+{
+    for (; Len; Off += d->Sector, p += d->Sector, Len -= d->Sector) {
+        struct kept **k = Find(d, Off);
+        if (!*k) {
+            if (d->KeptBytes > KEPT_MAX || !(*k = HeapAlloc(GetProcessHeap(), 0, sizeof(**k) + d->Sector))) return HFSP_E_NOMEM;
+            (*k)->Next = NULL; (*k)->At = Off;
+            d->KeptBytes += d->Sector;
+        }
+        CopyMemory((*k)->Data, p, d->Sector);
+    }
+    return HFSP_OK;
+}
+
+static BOOL StartTrial(DISK *d)
+{
+    d->Kept = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, KEPT * sizeof(*d->Kept));
+    d->Trial = d->Kept != NULL;
+    return d->Trial;
+}
+
+static void EndTrial(DISK *d)
+{
+    DWORD i;
+    for (i = 0; d->Kept && i < KEPT; i++)
+        while (d->Kept[i]) { struct kept *k = d->Kept[i]; d->Kept[i] = k->Next; HeapFree(GetProcessHeap(), 0, k); }
+    if (d->Kept) HeapFree(GetProcessHeap(), 0, d->Kept);
+    d->Kept = NULL; d->KeptBytes = 0; d->Trial = FALSE;
+}
 
 static BOOL Seek(DISK *d, ULONGLONG At)
 {
@@ -36,6 +94,8 @@ static int Read(void *Context, uint64_t Off, void *Out, uint32_t Len)
 {
     DISK *d = Context;
     BYTE *p = Out;
+    const uint64_t First = Off;
+    const uint32_t Whole = Len;
     if (Off > d->Size || Len > d->Size - Off) return HFSP_E_IO;
     while (Len) {
         DWORD n;
@@ -52,6 +112,7 @@ static int Read(void *Context, uint64_t Off, void *Out, uint32_t Len)
         CopyMemory(p, d->Buffer + (Off - d->At), n);
         p += n; Off += n; Len -= n;
     }
+    if (d->Trial) Overlay(d, First, Out, Whole);
     return HFSP_OK;
 }
 
@@ -59,7 +120,9 @@ static int Write(void *Context, uint64_t Off, const void *In, uint32_t Len)
 {
     DISK *d = Context;
     const BYTE *p = In;
-    if (!d->Write || Off % d->Sector || Len % d->Sector || Off > d->Size || Len > d->Size - Off) return HFSP_E_READONLY;
+    if ((!d->Write && !d->Trial) || Off % d->Sector || Len % d->Sector || Off > d->Size || Len > d->Size - Off) return HFSP_E_READONLY;
+    if (zones_touch(d->Zones, d->ZoneCount, Off, Len)) { d->Error = ERROR_NOT_SUPPORTED; return HFSP_E_IO; }
+    if (d->Trial) return Keep(d, Off, p, Len);
     d->Have = 0;
     while (Len) {
         DWORD n = Len < BUFFER ? Len : BUFFER, Done;
@@ -71,7 +134,7 @@ static int Write(void *Context, uint64_t Off, const void *In, uint32_t Len)
     return HFSP_OK;
 }
 
-static int Flush(void *Context) { DISK *d = Context; return FlushFileBuffers(d->Handle) ? HFSP_OK : Failed(d); }
+static int Flush(void *Context) { DISK *d = Context; return d->Trial || FlushFileBuffers(d->Handle) ? HFSP_OK : Failed(d); }
 static void *Alloc(void *Context, size_t n) { (void)Context; return HeapAlloc(GetProcessHeap(), 0, n); }
 static void Free(void *Context, void *p) { (void)Context; HeapFree(GetProcessHeap(), 0, p); }
 static const struct hfsp_ops Ops = { Read, Alloc, Free, Write, Flush, NULL };
@@ -168,13 +231,68 @@ static int CheckInside(DISK *d, const KEYRING *Ring, DWORD Keys, struct hfsp_che
     return e;
 }
 
+/* Sous BitLocker : un fichier du volume tient-il ses zones ? Sinon, rien n'y est ecrit. */
+static BOOL Guarded(DISK *d, const KEYRING *Ring, DWORD Keys)
+{
+    struct fs_vol *v = d->ZoneCount ? Alloc(d, sizeof(*v)) : NULL;
+    BOOL Ok = FALSE;
+    DWORD i;
+    uint32_t k;
+    if (!v) return FALSE;
+    if (!fs_mount(v, &Ops, d, d->Size)) {
+        for (i = 0; i < Keys; i++) for (k = 1; k <= fs_volumes(v); k++)
+            if (!memcmp(fs_uuid(v, k), Ring->Key[i].Volume, 16)) (void)fs_set_key(v, k, Ring->Key[i].Key);
+        Ok = !fs_guard_check(v, d->Zones, d->ZoneCount);
+        fs_unmount(v);
+    }
+    SecureZeroMemory(v, sizeof(*v));
+    Free(d, v);
+    return Ok;
+}
+
+static void Quiet(void *Context, const char *Line) { (void)Context; (void)Line; }
+
+/* Controle, ou repare si Fix : pour de vrai, ou en memoire pendant un essai. */
+static int Examine(DISK *d, int Kind, BOOL Storage, BOOL Fix, const KEYRING *Ring, DWORD Keys, void (*Say)(void *, const char *), void *Context, VERIFY_RESULT *Result)
+{
+    FILETIME Now, Local;
+    int e;
+    GetSystemTimeAsFileTime(&Now);
+    FileTimeToLocalFileTime(&Now, &Local);
+    if (Kind == VERIFY_APFS) {
+        struct apfs_check a = { 0 };
+        a.repair = Fix; a.sector = d->Sector;
+        a.keys = (const struct apfs_check_key *)Ring->Key; a.nkeys = Keys;
+        a.now = (int64_t)((((ULONGLONG)Now.dwHighDateTime << 32 | Now.dwLowDateTime) - 116444736000000000ull) * 100);
+        a.say = Say; a.say_ctx = Context; a.text = Translate;
+        e = apfs_check(&Ops, d, d->Size, &a);
+        Result->Found = a.found; Result->Left = a.left; Result->Files = a.files; Result->Folders = a.folders; Result->Skipped = a.skipped;
+    } else {
+        struct hfsp_check r = { 0 };
+        r.repair = Fix; r.sector = d->Sector;
+        r.now_gmt = Since1904(&Now); r.now_local = Since1904(&Local);
+        r.say = Say; r.say_ctx = Context; r.text = Translate;
+        e = Storage ? CheckInside(d, Ring, Keys, &r) : hfsp_check(&Ops, d, d->Size, &r);
+        Result->Found = r.found; Result->Left = r.left; Result->Files = r.files; Result->Folders = r.folders;
+    }
+    return e;
+}
+
+/* Sous BitLocker, volume ou ce fichier n'est pas lisible : peut-etre parce qu'il est abime. La reparation est d'abord essayee en memoire ;
+ * elle n'est faite que si le fichier est retrouve ensuite. */
+static BOOL Recovers(DISK *d, int Kind, BOOL Storage, const KEYRING *Ring, DWORD Keys)
+{
+    VERIFY_RESULT Ignored = { 0 };
+    BOOL Ok = StartTrial(d) && !Examine(d, Kind, Storage, TRUE, Ring, Keys, Quiet, NULL, &Ignored) && Guarded(d, Ring, Keys);
+    EndTrial(d);
+    return Ok;
+}
+
 int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*Say)(void *, const char *), void *Context, VERIFY_RESULT *Result)
 {
     DISK d = { 0 };
     GET_LENGTH_INFORMATION Length;
     DISK_GEOMETRY Geometry;
-    struct hfsp_check r = { 0 };
-    FILETIME Now, Local;
     KEYRING *Ring = NULL;
     DWORD n, Keys = 0;
     BOOL Storage = FALSE;
@@ -199,11 +317,6 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
     Kind = Recognize(&d, &Storage);
     if (d.Error) goto out;
     if (!(Kind & Kinds)) { Status = VERIFY_FOREIGN; goto out; }
-    if (Fix && UnderBitLocker(d.Handle)) {
-        Say(Context, Translate("Ce volume est protege par BitLocker, qui y reserve des zones que ce format n'evite pas : rien n'y est ecrit."));
-        d.Error = ERROR_NOT_SUPPORTED;
-        goto out;
-    }
     d.Have = 0;
     if (Kind == VERIFY_APFS || Storage) {
         Ring = VirtualAlloc(NULL, sizeof(*Ring), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -228,24 +341,14 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
         Status = VERIFY_FAILED;
         goto unlock;
     }
-    d.Write = Fix;
-    GetSystemTimeAsFileTime(&Now);
-    FileTimeToLocalFileTime(&Now, &Local);
-    if (Kind == VERIFY_APFS) {
-        struct apfs_check a = { 0 };
-        a.repair = Fix; a.sector = d.Sector;
-        a.keys = (const struct apfs_check_key *)Ring->Key; a.nkeys = Keys;
-        a.now = (int64_t)((((ULONGLONG)Now.dwHighDateTime << 32 | Now.dwLowDateTime) - 116444736000000000ull) * 100);
-        a.say = Say; a.say_ctx = Context; a.text = Translate;
-        e = apfs_check(&Ops, &d, d.Size, &a);
-        Result->Found = a.found; Result->Left = a.left; Result->Files = a.files; Result->Folders = a.folders; Result->Skipped = a.skipped;
-    } else {
-        r.repair = Fix; r.sector = d.Sector;
-        r.now_gmt = Since1904(&Now); r.now_local = Since1904(&Local);
-        r.say = Say; r.say_ctx = Context; r.text = Translate;
-        e = Storage ? CheckInside(&d, Ring, Keys, &r) : hfsp_check(&Ops, &d, d.Size, &r);
-        Result->Found = r.found; Result->Left = r.left; Result->Files = r.files; Result->Folders = r.folders;
+    if (Fix && BitLockerZones(d.Handle, d.Zones, &d.ZoneCount) && !Guarded(&d, Ring, Keys) && !Recovers(&d, Kind, Storage, Ring, Keys)) {
+        Say(Context, Translate("Ce volume est protege par BitLocker, qui y reserve des zones que ce volume n'evite pas : rien n'y est ecrit."));
+        d.Error = ERROR_NOT_SUPPORTED;
+        goto unlock;
     }
+    d.Error = 0; d.Have = 0;
+    d.Write = Fix;
+    e = Examine(&d, Kind, Storage, Fix, Ring, Keys, Say, Context, Result);
     Status = !e ? VERIFY_DONE : e == HFSP_E_NOTHFS ? VERIFY_FOREIGN : e == HFSP_E_NOSPACE ? VERIFY_NOSPACE : VERIFY_FAILED;
     if (Status == VERIFY_FAILED && !d.Error)
         d.Error = e == HFSP_E_NOMEM ? ERROR_NOT_ENOUGH_MEMORY : e == HFSP_E_UNSUPPORTED ? ERROR_NOT_SUPPORTED : e == HFSP_E_LOCKED ? ERROR_FILE_ENCRYPTED : ERROR_DISK_CORRUPT;

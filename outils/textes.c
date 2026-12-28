@@ -7,8 +7,8 @@
 BOOL French(void) { return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_FRENCH; }
 
 static const char *const Table[][2] = {
-    { "Ce volume est protege par BitLocker, qui y reserve des zones que ce format n'evite pas : rien n'y est ecrit.",
-      "This volume is protected by BitLocker, which reserves areas in it that this format does not avoid: nothing is written to it." },
+    { "Ce volume est protege par BitLocker, qui y reserve des zones que ce volume n'evite pas : rien n'y est ecrit.",
+      "This volume is protected by BitLocker, which reserves areas in it that this volume does not avoid: nothing is written to it." },
     { "D'autres anomalies ne sont pas affichees.",
       "More errors are not shown." },
     { "des extents",

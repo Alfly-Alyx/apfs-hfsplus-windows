@@ -11,6 +11,7 @@
 #include "apfs.h"
 #include "cs.h"
 #include "recognize.h"
+#include "bitlocker.h"
 
 #define FS_NAME_MAX HFSP_NAME_MAX
 #define FS_HOLE     APFS_HOLE
@@ -59,6 +60,8 @@ struct fs_vol {
     int8_t shut;                /* CoreStorage pas ouvert : racine sans contenu, toute lecture rend cette erreur. Voir cs.h. */
     uint8_t writable;           /* fs_rw_begin a reussi */
     int32_t tz;                 /* HFS simple : heure locale - GMT, en secondes */
+    uint64_t guard;             /* fichier qui occupe les zones de BitLocker, 0 : aucun ; son volume, comme dans fs_info */
+    uint32_t guard_vol;
     struct fs_info root;
 };
 
@@ -146,5 +149,11 @@ int  fs_set_size(struct fs_vol *v, struct fs_info *i, uint64_t size, int keep_bl
 int  fs_own(struct fs_vol *v, struct fs_info *i, uint64_t from, uint64_t to);
 /* mask : HFSP_SET_* ; prend create, modify, access, locked, invisible dans *i. */
 int  fs_set_info(struct fs_vol *v, const struct fs_info *i, uint32_t mask);
+/* ---- zones de BitLocker (bitlocker.h) ----------------------------------
+ * Le formateur les a notees occupees ; ce fichier les prend, dans la racine. A faire sitot le volume cree, entre fs_rw_begin et fs_rw_end. */
+int  fs_guard_make(struct fs_vol *v, const struct fs_zone *z, uint32_t n);
+/* Chaque zone est-elle dans ce fichier ? A demander avant fs_rw_begin et apres chaque fs_unlock ; HFSP_OK : le volume peut etre ecrit, et le
+ * fichier ne peut plus changer jusqu'au demontage. */
+int  fs_guard_check(struct fs_vol *v, const struct fs_zone *z, uint32_t n);
 int  fs_set_label(struct fs_vol *v, const uint16_t *name, uint32_t len);
 #endif

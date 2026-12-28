@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Acces au disque sous-jacent. Tous synchrones. */
 #include "hfspfs.h"
-#include "../core/bitlocker.h"
 
 static NTSTATUS NTAPI HfspDone(PDEVICE_OBJECT Dev, PIRP Irp, PVOID Event)
 {
@@ -188,44 +187,57 @@ VOID HfspProbeDisk(PHFSP_VCB Vcb)
     Vcb->Seeks = Property(Vcb->Target, StorageDeviceSeekPenaltyProperty, &s, sizeof(s)) && s.IncursSeekPenalty;
 }
 
-/* Voir is_bitlocker. Sans disque connu (conteneur de VeraCrypt) ou illisible : non. */
-BOOLEAN HfspUnderBitLocker(PDEVICE_OBJECT Target)
+/* 4096 octets du disque physique, dans une page. */
+static BOOLEAN RawRead(ULONG Number, LONGLONG At, PUCHAR Page)
 {
-    ULONG Room = FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + 32 * sizeof(DISK_EXTENT), i;
+    WCHAR Text[48];
+    UNICODE_STRING Name = { 0, 32 * sizeof(WCHAR), Text }, Digits = { 0, 12 * sizeof(WCHAR), Text + 32 };
+    PFILE_OBJECT Fo;
+    PDEVICE_OBJECT Disk;
+    IO_STATUS_BLOCK Iosb;
+    LARGE_INTEGER Off;
+    KEVENT Event;
+    PIRP Irp;
+    NTSTATUS Status = STATUS_INSUFFICIENT_RESOURCES;
+    (VOID)RtlIntegerToUnicodeString(Number, 10, &Digits);
+    (VOID)RtlAppendUnicodeToString(&Name, L"\\??\\PhysicalDrive");
+    (VOID)RtlAppendUnicodeStringToString(&Name, &Digits);
+    /* Lire des attributs n'ouvre que le disque : aucun systeme de fichiers n'est cherche dessus. */
+    if (!NT_SUCCESS(IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &Fo, &Disk))) return FALSE;
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    Off.QuadPart = At;
+    Irp = IoBuildSynchronousFsdRequest(IRP_MJ_READ, Disk, Page, 4096, &Off, &Event, &Iosb);
+    if (Irp) {
+        IoGetNextIrpStackLocation(Irp)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+        Status = IoCallDriver(Disk, Irp);
+        if (Status == STATUS_PENDING) { KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL); Status = Iosb.Status; }
+    }
+    ObDereferenceObject(Fo);
+    return NT_SUCCESS(Status);
+}
+
+/* Voir bitlocker.h. Vcb->Zones reste vide si leur place n'est pas connue. Sans disque connu (conteneur de VeraCrypt) ou illisible : pas de
+ * BitLocker. */
+VOID HfspProbeBitLocker(PHFSP_VCB Vcb)
+{
+    ULONG Room = FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + 32 * sizeof(DISK_EXTENT), i, n;
     VOLUME_DISK_EXTENTS *x = HfspAlloc(Room);
-    PUCHAR First = NULL;
-    BOOLEAN Found = FALSE;
-    if (!x) return FALSE;
-    First = ExAllocatePoolWithTag(NonPagedPoolNx, PAGE_SIZE, HFSP_TAG);      /* page entiere : alignee pour tous les disques */
-    if (First && NT_SUCCESS(HfspIoctl(Target, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, x, Room)))
-        for (i = 0; i < x->NumberOfDiskExtents && !Found; i++) {
-            WCHAR Text[48];
-            UNICODE_STRING Name = { 0, sizeof(Text), Text }, Digits = { 0, 12 * sizeof(WCHAR), Text + 32 };
-            PFILE_OBJECT Fo;
-            PDEVICE_OBJECT Disk;
-            IO_STATUS_BLOCK Iosb;
-            KEVENT Event;
-            PIRP Irp;
-            NTSTATUS Status = STATUS_INSUFFICIENT_RESOURCES;
-            (VOID)RtlIntegerToUnicodeString(x->Extents[i].DiskNumber, 10, &Digits);
-            Name.MaximumLength = 32 * sizeof(WCHAR);
-            (VOID)RtlAppendUnicodeToString(&Name, L"\\??\\PhysicalDrive");
-            (VOID)RtlAppendUnicodeStringToString(&Name, &Digits);
-            /* Lire des attributs n'ouvre que le disque : aucun systeme de fichiers n'est cherche dessus. */
-            if (!NT_SUCCESS(IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &Fo, &Disk))) continue;
-            KeInitializeEvent(&Event, NotificationEvent, FALSE);
-            Irp = IoBuildSynchronousFsdRequest(IRP_MJ_READ, Disk, First, 4096, &x->Extents[i].StartingOffset, &Event, &Iosb);
-            if (Irp) {
-                IoGetNextIrpStackLocation(Irp)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
-                Status = IoCallDriver(Disk, Irp);
-                if (Status == STATUS_PENDING) { KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL); Status = Iosb.Status; }
-            }
-            Found = NT_SUCCESS(Status) && is_bitlocker(First);
-            ObDereferenceObject(Fo);
+    PUCHAR Page[4] = { NULL };
+    uint64_t Where[3];
+    if (!x) return;
+    for (n = 0; n < 4 && (Page[n] = ExAllocatePoolWithTag(NonPagedPoolNx, PAGE_SIZE, HFSP_TAG)) != NULL; n++) {}   /* pages entieres : alignees pour tous les disques */
+    if (n && NT_SUCCESS(HfspIoctl(Vcb->Target, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, x, Room)))
+        for (i = 0; i < x->NumberOfDiskExtents && !Vcb->BitLocker; i++) {
+            LONGLONG Start = x->Extents[i].StartingOffset.QuadPart;
+            if (!RawRead(x->Extents[i].DiskNumber, Start, Page[0]) || !is_bitlocker(Page[0])) continue;
+            Vcb->BitLocker = TRUE;
+            if (n < 4 || x->NumberOfDiskExtents != 1 || !bitlocker_where(Page[0], Vcb->Size, Where)) continue;
+            for (n = 1; n < 4 && RawRead(x->Extents[0].DiskNumber, Start + (LONGLONG)Where[n - 1], Page[n]); n++) {}
+            if (n == 4 && bitlocker_zones(Where, (const uint8_t *const *)Page + 1, Vcb->Size, Vcb->Zones)) Vcb->ZoneCount = BITLOCKER_ZONES;
+            n = 4;
         }
-    if (First) ExFreePoolWithTag(First, HFSP_TAG);
+    for (i = 0; i < 4; i++) if (Page[i]) ExFreePoolWithTag(Page[i], HFSP_TAG);
     HfspFree(x);
-    return Found;
 }
 
 /* Envoie l'IRP au disque et attend ; l'IRP reste a terminer par l'appelant. */
@@ -272,7 +284,7 @@ static int CoreWrite(void *ctx, uint64_t off, const void *buf, uint32_t len)
 {
     PHFSP_VCB Vcb = ctx;
     NTSTATUS s;
-    if (Vcb->Dead || off + len < off || off + len > Vcb->Size) return HFSP_E_IO;
+    if (Vcb->Dead || off + len < off || off + len > Vcb->Size || HfspReserved(Vcb, off, len)) return HFSP_E_IO;
     s = HfspDiskWrite(Vcb->Target, off, buf, len, Vcb->Checking);
     if (!NT_SUCCESS(s)) DbgPrint("apfshfsd : ecriture refusee par le disque (%x)\n", s);
     return NT_SUCCESS(s) ? HFSP_OK : HFSP_E_IO;
@@ -294,7 +306,7 @@ static void CoreDiscard(void *ctx, const struct hfsp_span *s, uint32_t n)
     NTSTATUS Status;
     if (!Vcb->Trim || Vcb->Dead || !n || n > HFSP_SPANS) return;
     for (i = 0; i < n; i++) {
-        if (s[i].off > Vcb->Size || s[i].len > Vcb->Size - s[i].off) return;
+        if (s[i].off > Vcb->Size || s[i].len > Vcb->Size - s[i].off || HfspReserved(Vcb, s[i].off, s[i].len)) return;
         d.r[i].StartingOffset = (LONGLONG)s[i].off;
         d.r[i].LengthInBytes = s[i].len;
         Sum += s[i].len;

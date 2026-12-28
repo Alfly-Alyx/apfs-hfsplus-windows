@@ -152,7 +152,8 @@ NTSTATUS HfspGather(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Vcb->Dead) Status = STATUS_VOLUME_DISMOUNTED;
     else if (Fcb->Deleted || Fcb->DeletePending) Status = STATUS_FILE_DELETED;
     else if (!Vcb->V.writable) Status = STATUS_MEDIA_WRITE_PROTECTED;
-    else if (Fcb->Info.compressed && b->Done == HFSP_COUNT) {   /* son contenu n'est pas dans ses donnees : rien a rassembler */
+    else if (b->Done == HFSP_COUNT && (Fcb->Info.compressed || (Vcb->V.guard && !fs_can_write(&Vcb->V, &Fcb->Info)))) {
+        /* Son contenu n'est pas dans ses donnees, ou il tient les zones de BitLocker : rien a rassembler. */
         g.target = g.at = g.extents = 0; g.done = 1; Status = STATUS_SUCCESS;
     }
     else if (Fcb->Info.link || Fcb->Info.compressed) Status = STATUS_NOT_SUPPORTED;
@@ -198,6 +199,7 @@ static NTSTATUS ZeroDisk(PHFSP_FCB Fcb, ULONGLONG From, ULONGLONG To)
         e = fs_map_offset(&Vcb->V, &Fcb->Map, From, &Disk, &Run);
         if (e || Disk == FS_HOLE) { Status = STATUS_FILE_CORRUPT_ERROR; break; }
         n = (ULONG)min(min(Run, (uint64_t)(To - From)), (uint64_t)ZERO_CHUNK);
+        if (HfspReserved(Vcb, Disk, max(n, Vcb->Sector))) { Status = STATUS_FILE_CORRUPT_ERROR; break; }
         Key = fs_map_key(&Vcb->V, &Fcb->Map, From, &Unit);
         if (Head) {                     /* garder le debut du secteur */
             n = Vcb->Sector;
@@ -230,7 +232,7 @@ static NTSTATUS WriteDirect(PHFSP_FCB Fcb, PIRP Irp, ULONGLONG Off, ULONG Len)
         e = fs_map_offset(&Vcb->V, &Fcb->Map, Off + Done, &Disk, &Run);
         if (e || Disk == FS_HOLE || Disk >= Vcb->Size) return STATUS_FILE_CORRUPT_ERROR;
         n = (ULONG)min(min(Run, (uint64_t)MAX_IO), (uint64_t)(Len - Done));
-        if (n & (Vcb->Sector - 1)) return STATUS_FILE_CORRUPT_ERROR;
+        if ((n & (Vcb->Sector - 1)) || HfspReserved(Vcb, Disk, n)) return STATUS_FILE_CORRUPT_ERROR;
         Key = fs_map_key(&Vcb->V, &Fcb->Map, Off + Done, &Unit);
         Status = Key ? HfspDiskSeal(Vcb, Key, Unit, Disk, Va + Done, n) :
                        HfspDiskMdl(Vcb->Target, Disk, Irp->MdlAddress, Done, n, FALSE, TRUE);
@@ -512,7 +514,8 @@ VOID HfspBeginWrites(PHFSP_VCB Vcb)
     KeQuerySystemTime(&Now);
     ExSystemTimeToLocalTime(&Now, &Local);
     ExAcquireResourceExclusiveLite(&Vcb->Meta, TRUE);
-    e = fs_rw_begin(&Vcb->V, Vcb->Sector, (uint64_t)Now.QuadPart, (int32_t)((Local.QuadPart - Now.QuadPart) / 10000000));
+    if (Vcb->BitLocker || Vcb->ZoneCount) Vcb->BitLocker = fs_guard_check(&Vcb->V, Vcb->Zones, Vcb->ZoneCount) != HFSP_OK;
+    e = Vcb->BitLocker ? HFSP_E_READONLY : fs_rw_begin(&Vcb->V, Vcb->Sector, (uint64_t)Now.QuadPart, (int32_t)((Local.QuadPart - Now.QuadPart) / 10000000));
     ExReleaseResourceLite(&Vcb->Meta);
     if (e) DbgPrint("apfshfsd : volume en lecture seule (%d)\n", e);
 out:

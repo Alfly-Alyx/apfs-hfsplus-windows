@@ -1,5 +1,5 @@
-﻿# Volumes APFS, HFS+ et HFS sous BitLocker : le driver n'y ecrit rien, ne les annonce pas abimes ; reparation, defragmentation, TRIM et
-# formatage refuses. $togo, donne par togo.ps1 : BitLocker To Go. Vrai BitLocker de Windows. Nos formats y sont copies depuis un autre disque, puisque le formatage est refuse.
+﻿# Volumes APFS, HFS+ et HFS copies sous BitLocker, donc sans le fichier qui prend ses zones : le driver n'y ecrit rien, ne les annonce pas
+# abimes ; reparation, defragmentation et TRIM refuses. Les formater les rend ordinaires (reserve.ps1). $togo, donne par togo.ps1 : BitLocker To Go. Vrai BitLocker de Windows. Nos formats y sont copies depuis un autre disque.
 param([string]$Kit)
 . "$Kit\commun.ps1"
 . "$Kit\fenetres.ps1"
@@ -79,7 +79,6 @@ function Protege($d, $fs, $hache, $debut, $entier) {
     Lancer "$Kit\apfshfs-disk.exe" "$d /D"; Voir "${fs} : defragmentation refusee" { $script:code } 3
     Lancer "$Kit\apfshfs-disk.exe" "$d /C"; if ($entier) { Voir "${fs} : verification seule permise, volume sain" { $script:code } 0 }
     Lancer "$Kit\apfshfs-disk.exe" "$d /F"; Voir "${fs} : reparation refusee, et le message le dit" { $script:code -ne 0 -and $script:sortie -match 'BitLocker' }
-    Voir "${fs} : formatage refuse" { '{0:X8}' -f [Fmt]::Faire($dll, "\??\$d", $fs) } '80310039'
     Voir "${fs} : rien n'a change sur le disque" { [Cle]::Disque($d, '') } $avant
     Voir "${fs} : aucun evenement 55" { Evenements $debut } 0
 }
@@ -106,7 +105,6 @@ foreach ($f in $types.Keys) {
     for ($i = 0; $i -lt 60 -and (Get-BitLockerVolume $d).VolumeStatus -ne 'FullyEncrypted'; $i++) { Start-Sleep 1 }
     Note "   $d $((Get-BitLockerVolume $d).VolumeStatus) $((Get-BitLockerVolume $d).EncryptionPercentage) %"; $vrais++
     Voir "$d, marque de BitLocker sur le disque" { [Brut]::Marque($d) } $(if ($togo) { 'MSWIN4.1' } else { '-FVE-FS-' })
-    Voir "BitLocker, formater $f : refuse" { '{0:X8}' -f [Fmt]::Faire($dll, "\??\$d", $f) } '80310039'
     Voir "$f sur l'autre disque" { [Fmt]::Faire($dll, "\??\$u", $f) } 0; $h[$d] = Remplir $u
     Voir "vider $u" { Write-VolumeCache $u[0] } ''
     # Un bloc tombe dans une zone de BitLocker est perdu : ecrire encore deplace les structures d'APFS, et l'on recommence.
@@ -122,6 +120,7 @@ if ($vrais -eq 3) {
     foreach ($f in $types.Keys) {
         $d = $types[$f]; Voir "$d deverrouille" { (Unlock-BitLocker -MountPoint $d -Password $mot).LockStatus } 'Unlocked'; Start-Sleep 1
         Protege $d $f $h[$d] $t0 $entiers[$d]
+        Voir "$f : formater ce volume" { [Fmt]::Faire($dll, "\??\$d", $f) } 0; Voir "$f : ouvert en ecriture" { [Cle]::Infos("$d\") -notmatch 'lecture seule' }
         Voir "$d verrouille de nouveau" { (Lock-BitLocker -MountPoint $d -ForceDismount).LockStatus } 'Locked'
     }
     # La commande format de Windows retire elle-meme BitLocker d'abord, comme pour NTFS.

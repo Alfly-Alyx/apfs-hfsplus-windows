@@ -153,6 +153,8 @@ int  apfs_remove(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const ui
 int  apfs_rename(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uint16_t *name, uint32_t len,
                  uint64_t to, const uint16_t *nname, uint32_t nlen, int replace);
 int  apfs_reserve(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t bytes, struct apfs_info *out);
+/* Ajoute au bout du fichier ces blocs precis, deja notes occupes mais a personne : voir fs_guard_make. */
+int  apfs_place(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t start, uint64_t count, struct apfs_info *out);
 int  apfs_set_size(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, struct apfs_info *out);
 int  apfs_set_used(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, struct apfs_info *out);
 /* Donne au fichier ses propres blocs entre from et to : trous remplis de zeros, blocs

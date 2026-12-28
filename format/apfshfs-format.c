@@ -12,6 +12,7 @@
 #include "apfs/apfs_format.h"
 #include "formater.h"
 #include "../outils/bitlocker.h"
+#include "../core/fs.h"
 #ifdef MOT_DE_PASSE
 #include "../core/apfs_newkey.h"
 #endif
@@ -23,10 +24,25 @@
 typedef struct {
     const VOLFMT_REQUEST *Request; VOLUME Volume; DWORD Error; BOOL Written;
     const FORMAT_PASSWORD *Password;
+    struct fs_zone Zones[BITLOCKER_ZONES]; DWORD ZoneCount;     /* zones que BitLocker garde pour lui */
     BOOL Hold; BYTE First[4096];        /* bloc 0 garde ici jusqu'a la fin : rien n'est reconnaissable avant */
 } JOB;
 
 static int Fail(JOB *Job, DWORD rc) { Job->Error = rc; return HFSP_E_IO; }
+
+/* Hors des zones de BitLocker, ou une ecriture serait perdue. Des zeros peuvent y etre oublies : elles se lisent ainsi. */
+static DWORD Put(JOB *Job, uint64_t Offset, const BYTE *Data, uint32_t Length)
+{
+    DWORD rc = ERROR_SUCCESS;
+    while (Length && rc == ERROR_SUCCESS) {
+        int Inside;
+        uint32_t n = (uint32_t)zones_step(Job->Zones, Job->ZoneCount, Offset, Length, &Inside), i;
+        for (i = 0; Inside && i < n; i++) if (Data[i]) return ERROR_NOT_SUPPORTED;
+        if (!Inside) rc = VolumeWrite(&Job->Volume, Offset, Data, n);
+        Offset += n; Data += n; Length -= n;
+    }
+    return rc;
+}
 
 static int JobWrite(void *Context, uint64_t Offset, const void *Data, uint32_t Length)
 {
@@ -38,7 +54,7 @@ static int JobWrite(void *Context, uint64_t Offset, const void *Data, uint32_t L
     if (!Job->Request->Progress(Job->Request->Context, Job->Request->Flags & VOLFMT_QUICK ? 50 : 99))
         return Fail(Job, ERROR_CANCELLED);
     Job->Written = TRUE;
-    rc = VolumeWrite(&Job->Volume, Offset, Data, Length);
+    rc = Put(Job, Offset, Data, Length);
     return rc ? Fail(Job, rc) : 0;
 }
 static int JobFlush(void *Context)
@@ -71,6 +87,7 @@ static void *JobAlloc(void *Context, size_t n) { (void)Context; return malloc(n)
 static void JobFree(void *Context, void *p) { (void)Context; free(p); }
 static const struct hfsfmt_ops WriteOps = { JobWrite, JobFlush, JobAlloc, JobFree };
 static const struct hfsp_ops ReadOps = { JobRead, JobAlloc, JobFree, NULL, NULL, NULL };
+static const struct hfsp_ops FullOps = { JobRead, JobAlloc, JobFree, JobWrite, JobFlush, NULL };
 
 static ULONGLONG Now(BOOL Local)
 {
@@ -94,6 +111,33 @@ static void HfsOptions(struct hfsfmt_opts *o, const JOB *Job, int Options)
     o->now_gmt = (uint32_t)(Now(FALSE) / 10000000 - 9561628800ull);
     o->now_local = (uint32_t)(Now(TRUE) / 10000000 - 9561628800ull);
     RtlGenRandom(o->uuid, sizeof(o->uuid));
+    o->avoid = Job->Zones; o->navoid = Job->ZoneCount;
+}
+
+/* Sous BitLocker : un fichier du nouveau volume prend les zones que le formateur a laissees de cote, puis tout est relu. Sans lui, le driver
+ * n'ecrirait rien dans ce volume. */
+static int Guard(JOB *Job)
+{
+    struct fs_vol *v = malloc(sizeof(*v));
+    ULONGLONG Gmt = Now(FALSE), Local = Now(TRUE);
+    int Step, e = v ? 0 : HFSP_E_NOMEM, End;
+    for (Step = 0; Step < 2 && !e; Step++) {
+        e = fs_mount(v, &FullOps, Job, Job->Volume.Size);
+        if (e) break;
+        if (Job->Password) e = fs_unlock(v, 1, Job->Password->Text, Job->Password->Length);
+        if (!e && !Step) {
+            e = fs_rw_begin(v, Job->Volume.SectorSize, Gmt, (int32_t)((LONGLONG)(Local - Gmt) / 10000000));
+            if (!e) {
+                e = fs_guard_make(v, Job->Zones, Job->ZoneCount);
+                End = fs_rw_end(v);
+                if (!e) e = End;
+            }
+        } else if (!e) e = fs_guard_check(v, Job->Zones, Job->ZoneCount);
+        fs_unmount(v);
+    }
+    if (v) SecureZeroMemory(v, sizeof(*v));
+    free(v);
+    return e;
 }
 
 /* ---- une fonction de creation, une de relecture par format --------------- */
@@ -132,11 +176,10 @@ static int MakeApfs(JOB *Job, int Options)
     o.case_sensitive = (Options & CASE) != 0;
     o.now_ns = (Now(FALSE) - 116444736000000000ull) * 100;
     RtlGenRandom(o.uuid, sizeof(o.uuid));
+    o.avoid = Job->Zones; o.navoid = Job->ZoneCount;
     return apfs_format(&WriteOps, Job, &o);
 }
 #ifdef MOT_DE_PASSE
-static const struct hfsp_ops FullOps = { JobRead, JobAlloc, JobFree, JobWrite, JobFlush, NULL };
-
 /* Chiffre le volume vide qui vient d'etre cree, puis verifie que le mot de passe l'ouvre. */
 static int MakeCrypt(JOB *Job, int Options)
 {
@@ -163,6 +206,7 @@ static int MakeCrypt(JOB *Job, int Options)
         }
     }
     free(c);
+    if (!e && Job->ZoneCount) e = Guard(Job);
     Job->Hold = FALSE;
     if (!e) e = JobWrite(Job, 0, Job->First, sizeof(Job->First));
     return e ? e : JobFlush(Job);
@@ -232,19 +276,20 @@ static DWORD Erase(JOB *Job)
     for (Done = 0; rc == ERROR_SUCCESS && Done < Size; Done += n) {
         n = Size - Done < CHUNK ? (ULONG)(Size - Done) : CHUNK;
         if (!Job->Request->Progress(Job->Request->Context, (ULONG)(Done * 98 / Size))) { rc = ERROR_CANCELLED; break; }
-        rc = VolumeWrite(&Job->Volume, Done, Zeros, n);
+        rc = Put(Job, Done, Zeros, n);
     }
     free(Zeros);
     return rc;
 }
 
-static BOOL IsBitLocker(PCWSTR Name)
+static BOOL IsBitLocker(PCWSTR Name, struct fs_zone Zones[BITLOCKER_ZONES], DWORD *Count)
 {
     UNICODE_STRING Path; OBJECT_ATTRIBUTES Oa; IO_STATUS_BLOCK Iosb; HANDLE h; BOOL Found;
+    *Count = 0;
     RtlInitUnicodeString(&Path, Name);
     InitializeObjectAttributes(&Oa, &Path, OBJ_CASE_INSENSITIVE, NULL, NULL);
     if (NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &Oa, &Iosb, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT) < 0) return FALSE;
-    Found = UnderBitLocker(h);
+    Found = BitLockerZones(h, Zones, Count);
     CloseHandle(h);
     return Found;
 }
@@ -260,8 +305,8 @@ DWORD FormatRun(const VOLFMT_REQUEST *Request, const FORMAT_PASSWORD *Password)
 #ifdef MOT_DE_PASSE
     if (Formats[i].Make == MakeCrypt && (!Password || !Password->Length)) return ERROR_INVALID_PASSWORD;
 #endif
-    if (IsBitLocker(Request->Volume)) return FORMAT_E_BITLOCKER;
     memset(&Job, 0, sizeof(Job));
+    if (IsBitLocker(Request->Volume, Job.Zones, &Job.ZoneCount) && !Job.ZoneCount) return FORMAT_E_BITLOCKER;  /* place de ses zones inconnue */
     Job.Request = Request;
     Job.Password = Password;
     rc = VolumeAcquire(Request, &Job.Volume);
@@ -274,6 +319,7 @@ DWORD FormatRun(const VOLFMT_REQUEST *Request, const FORMAT_PASSWORD *Password)
     if (rc == ERROR_SUCCESS) {
         e = Formats[i].Make(&Job, Formats[i].Options);
         if (!e) e = Formats[i].Check(&Job);
+        if (!e && Job.ZoneCount && !Password) e = Guard(&Job);      /* avec mot de passe : deja fait, avant de rendre le volume reconnaissable */
         if (e) switch (e) {
         case HFSP_E_IO:          rc = Job.Error ? Job.Error : ERROR_WRITE_FAULT; break;
         case HFSP_E_NOMEM:       rc = ERROR_NOT_ENOUGH_MEMORY; break;

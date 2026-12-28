@@ -194,6 +194,8 @@ int  ap_touch(struct apfs_ct *c, struct ap_page *p);
 int  ap_find_run(struct apfs_ct *c, uint64_t want, uint64_t *start);
 /* Alloue de 1 a want blocs d'un seul tenant. goal : bloc prefere, 0 sinon. */
 int  ap_alloc(struct apfs_ct *c, struct apfs_fs *f, uint64_t want, int data, uint64_t goal, uint64_t *start, uint64_t *got);
+/* Vrai (1) si tous ces blocs sont notes occupes ; negatif : erreur. */
+int  ap_all_used(struct apfs_ct *c, uint64_t start, uint64_t len);
 int  ap_free(struct apfs_ct *c, struct apfs_fs *f, uint64_t start, uint64_t len);
 int  ap_chunk_load(struct apfs_ct *c, struct ap_chunk *k);
 int  ap_list_add(struct apfs_ct *c, struct ap_list *l, uint64_t xid, uint64_t start, uint64_t len);

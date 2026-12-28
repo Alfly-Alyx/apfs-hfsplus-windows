@@ -1367,6 +1367,36 @@ int hfsp_unpacked(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t s
 
 int hfsp_reserve(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t bytes, struct hfsp_info *out)
 { return resize(v, parent, cnid, bytes, RS_RESERVE, 0, out); }
+struct place { uint32_t parent, cnid, start, count; struct hfsp_info *out; };
+
+static int do_place(struct hfsp_vol *v, void *arg)
+{
+    struct place *a = arg;
+    struct loc l;
+    struct hfsp_fork f;
+    uint32_t i, s, c;
+    int e = loc_cnid_find(v, a->parent, a->cnid, &l);
+    if (e) return e;
+    if (loc_isdir(v, &l) || a->start >= v->total_blocks || a->count > v->total_blocks - a->start) return HFSP_E_INVAL;
+    for (i = 0; i < a->count; i++) {            /* aucun bloc libre */
+        e = bm_find(v, a->start + i, a->start + i + 1, 1, HERE, &s, &c);
+        if (e || c) return e ? e : HFSP_E_INVAL;
+    }
+    fork_get(v, &l, 0, &f);
+    if (v->plain && f.blocks + a->count > 65535) return HFSP_E_NOSPACE;
+    e = fork_add(v, a->cnid, 0, &f, a->start, a->count);
+    if (e) return e;
+    fork_put(v, &l, 0, &f);
+    e = loc_put(v, &l);
+    return e ? e : info_out(v, a->parent, &l, a->out);
+}
+
+int hfsp_place(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint32_t start, uint32_t count, struct hfsp_info *out)
+{
+    struct place a = { parent, cnid, start, count, out };
+    return run(v, do_place, &a);
+}
+
 int hfsp_set_size(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t size, struct hfsp_info *out)
 { return resize(v, parent, cnid, size, RS_SIZE, 0, out); }
 int hfsp_set_used(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t size, struct hfsp_info *out)

@@ -77,6 +77,7 @@ static void uuid_text(char *s, const uint8_t *in)
 int apfs_format(const struct hfsfmt_ops *ops, void *ctx, const struct apfsfmt_opts *o)
 {
     static struct parameters pr;
+    static struct fs_zone avoid[BITLOCKER_ZONES];
     static char id[2][37], label[APFS_VOLNAME_LEN];
     u64 end, n, off;
     void *z;
@@ -97,6 +98,9 @@ int apfs_format(const struct hfsfmt_ops *ops, void *ctx, const struct apfsfmt_op
     uuid_text(id[0], o->uuid[0]); pr.main_uuid = id[0];
     uuid_text(id[1], o->uuid[1]); pr.vol_uuid = id[1];
     if (o->size < 1024 * 1024) return HFSP_E_UNSUPPORTED;
+    if (o->navoid && (!(pr.avoid_count = zones_blocks(o->avoid, o->navoid, 0, (uint32_t)pr.blocksize, pr.main_blkcnt, avoid)) || !avoid[0].off))
+        return HFSP_E_UNSUPPORTED;
+    pr.avoid = avoid;
 
     if (!setjmp(out)) {
         /* Efface les anciennes signatures au debut et a la fin. */

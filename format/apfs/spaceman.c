@@ -23,10 +23,13 @@ struct device_info {
 	u64 first_cib;		/* Block number for first chunk-info block */
 	u64 first_cab;		/* Block number for first cib address block */
 
-	u64 used_blocks_end;	/* Block right after the last one we allocate */
-	u64 used_chunks_end;	/* Chunk right after the last one we allocate */
+	/* Everything we allocate; the avoided areas count, so that nobody takes them */
+	struct fs_zone used[6 + BITLOCKER_ZONES];
+	u32 used_count;
+	u64 used_chunks;	/* Number of chunks with blocks in use */
+	u64 bmaps_given;	/* Number of bitmaps already assigned to their chunk */
 
-	u64 first_chunk_bmap;	/* Block number for the first chunk's bitmap */
+	u64 first_chunk_bmap;	/* First bitmap block; only for the chunks in use, in order */
 };
 
 /* Extra information about the space manager */
@@ -109,41 +112,73 @@ u32 spaceman_size(void)
  */
 static u32 count_used_blocks_in_chunk(struct device_info *dev, u64 chunkno)
 {
-	u32 first_chunk_ip_blocks;
+	u64 start = chunkno * blocks_per_chunk(), end = start + blocks_per_chunk();
+	u32 blocks = 0, i;
 
-	if (chunkno >= dev->used_chunks_end)
-		return 0;
+	for (i = 0; i < dev->used_count; ++i) {
+		u64 first = dev->used[i].off, last = first + dev->used[i].len;
 
-	/* The tier 2 device only has a superblock */
-	if (dev->used_blocks_end == 1)
-		return 1;
-
-	/* The internal pool may not fit whole in the chunk */
-	first_chunk_ip_blocks = MIN(sm_info.ip_blocks, blocks_per_chunk() - sm_info.ip_base);
-
-	if (chunkno == 0) {
-		u32 blocks = 0;
-
-		/* This stuff always goes in the first chunk */
-		blocks += 1;			/* Block zero */
-		blocks += CPOINT_DESC_BLOCKS;	/* Checkpoint descriptor blocks */
-		blocks += CPOINT_DATA_BLOCKS;	/* Checkpoint data blocks */
-		blocks += 2;			/* Container object map and its root */
-		blocks += 6;			/* Volume superblock and its trees */
-		blocks += sm_info.ip_bmap_blocks; /* Internal pool bitmap blocks */
-		if (fd_tier2 != -1)
-			blocks += 2; /* Fusion middle-tree and writeback cache */
-
-		blocks += first_chunk_ip_blocks;
-		return blocks;
+		if (first < start)
+			first = start;
+		if (last > end)
+			last = end;
+		if (first < last)
+			blocks += last - first;
 	}
+	return blocks;
+}
 
-	/* Later chunks are only needed for the rest of the internal pool */
-	if (chunkno != dev->used_chunks_end - 1)
-		return blocks_per_chunk();
+/**
+ * next_used_chunk - Find the first chunk with allocated blocks
+ * @dev:	device to check
+ * @chunkno:	chunk number to start from
+ *
+ * Returns the chunk count of the device if there are none.
+ */
+static u64 next_used_chunk(struct device_info *dev, u64 chunkno)
+{
+	u64 next = dev->chunk_count;
+	u32 i;
 
-	/* Last chunk */
-	return (sm_info.ip_blocks - first_chunk_ip_blocks) % blocks_per_chunk();
+	for (i = 0; i < dev->used_count; ++i) {
+		u64 first = dev->used[i].off / blocks_per_chunk();
+		u64 last = (dev->used[i].off + dev->used[i].len - 1) / blocks_per_chunk();
+
+		if (last < chunkno)
+			continue;
+		if (first < chunkno)
+			first = chunkno;
+		if (first < next)
+			next = first;
+	}
+	return next;
+}
+
+/**
+ * mark_as_used - Take note of some allocated blocks
+ * @dev:	device for the blocks
+ * @start:	first block number
+ * @length:	block count
+ */
+static void mark_as_used(struct device_info *dev, u64 start, u64 length)
+{
+	if (start + length > dev->block_count)
+		fatal("device is too small");
+	dev->used[dev->used_count].off = start;
+	dev->used[dev->used_count++].len = length;
+}
+
+/**
+ * count_used_chunks - Count the chunks with allocated blocks
+ * @dev:	device to check
+ */
+static u64 count_used_chunks(struct device_info *dev)
+{
+	u64 count = 0, chunkno;
+
+	for (chunkno = next_used_chunk(dev, 0); chunkno < dev->chunk_count; chunkno = next_used_chunk(dev, chunkno + 1))
+		++count;
+	return count;
 }
 
 /**
@@ -155,14 +190,14 @@ static u32 count_used_blocks(struct device_info *dev)
 	u32 blocks = 0;
 	u64 chunkno;
 
-	for (chunkno = 0; chunkno < dev->used_chunks_end; ++chunkno)
+	for (chunkno = next_used_chunk(dev, 0); chunkno < dev->chunk_count; chunkno = next_used_chunk(dev, chunkno + 1))
 		blocks += count_used_blocks_in_chunk(dev, chunkno);
 	return blocks;
 }
 
 /**
- * bmap_mark_as_used - Mark a range as used in the allocation bitmap
- * @bitmap:	allocation bitmap for the first chunk
+ * bmap_mark_as_used - Mark a range as used in an allocation bitmap
+ * @bitmap:	the bitmap
  * @paddr:	first block number
  * @length:	block count
  */
@@ -180,54 +215,30 @@ static void bmap_mark_as_used(u64 *bitmap, u64 paddr, u64 length)
 }
 
 /**
- * make_main_alloc_bitmap - Make the allocation bitmap for the main device
+ * make_alloc_bitmap - Make the allocation bitmap for a device
+ * @dev: the device
  */
-static void make_main_alloc_bitmap(void)
+static void make_alloc_bitmap(struct device_info *dev)
 {
-	struct device_info *dev = NULL;
-	void *bmap = NULL;
+	u64 bno = dev->first_chunk_bmap, chunkno;
 
-	dev = &sm_info.dev_info[APFS_SD_MAIN];
-	bmap = get_zeroed_blocks(dev->used_chunks_end);
+	for (chunkno = next_used_chunk(dev, 0); chunkno < dev->chunk_count; chunkno = next_used_chunk(dev, chunkno + 1)) {
+		u64 start = chunkno * blocks_per_chunk(), end = start + blocks_per_chunk();
+		void *bmap = get_zeroed_block();
+		u32 i;
 
-	/* Block zero */
-	bmap_mark_as_used(bmap, 0, 1);
-	/* Checkpoint descriptor blocks */
-	bmap_mark_as_used(bmap, CPOINT_DESC_BASE, CPOINT_DESC_BLOCKS);
-	/* Checkpoint data blocks */
-	bmap_mark_as_used(bmap, CPOINT_DATA_BASE, CPOINT_DATA_BLOCKS);
-	/* Container object map and its root */
-	bmap_mark_as_used(bmap, MAIN_OMAP_BNO, 2);
-	/* Volume superblock and its trees */
-	bmap_mark_as_used(bmap, FIRST_VOL_BNO, 6);
-	/* Internal pool bitmap blocks */
-	bmap_mark_as_used(bmap, IP_BMAP_BASE, sm_info.ip_bmap_blocks);
-	/* Internal pool blocks */
-	bmap_mark_as_used(bmap, sm_info.ip_base, sm_info.ip_blocks);
-	/* Fusion drive stuff */
-	if (fd_tier2 != -1) {
-		bmap_mark_as_used(bmap, FUSION_MT_BNO, 1);
-		bmap_mark_as_used(bmap, FUSION_WBC_FIRST_BNO, 1);
+		for (i = 0; i < dev->used_count; ++i) {
+			u64 first = dev->used[i].off, last = first + dev->used[i].len;
+
+			if (first < start)
+				first = start;
+			if (last > end)
+				last = end;
+			if (first < last)
+				bmap_mark_as_used(bmap, first - start, last - first);
+		}
+		apfs_writeall(bmap, 1, bno++);
 	}
-
-	apfs_writeall(bmap, dev->used_chunks_end, dev->first_chunk_bmap);
-}
-
-/**
- * make_tier2_alloc_bitmap - Make the allocation bitmap for the tier 2 device
- */
-static void make_tier2_alloc_bitmap(void)
-{
-	struct device_info *dev = NULL;
-	void *bmap = NULL;
-
-	dev = &sm_info.dev_info[APFS_SD_TIER2];
-	bmap = get_zeroed_blocks(dev->used_chunks_end);
-
-	/* Block zero */
-	bmap_mark_as_used(bmap, 0, 1);
-
-	apfs_writeall(bmap, dev->used_chunks_end, dev->first_chunk_bmap);
 }
 
 /*
@@ -248,21 +259,22 @@ static u64 make_chunk_info(struct device_info *dev, struct apfs_chunk_info *chun
 {
 	u64 remaining_blocks = dev->block_count - start;
 	u64 chunkno = start / blocks_per_chunk();
-	u32 block_count, free_count;
+	u32 block_count, free_count, used_count;
 
 	chunk->ci_xid = cpu_to_le64(MKFS_XID);
 	chunk->ci_addr = cpu_to_le64(start);
 
-	/* Later chunks are just holes */
-	if (start < dev->used_blocks_end)
-		chunk->ci_bitmap_addr = cpu_to_le64(dev->first_chunk_bmap + chunkno);
+	/* Chunks with nothing in use are just holes; the chunks come in order */
+	used_count = count_used_blocks_in_chunk(dev, chunkno);
+	if (used_count)
+		chunk->ci_bitmap_addr = cpu_to_le64(dev->first_chunk_bmap + dev->bmaps_given++);
 
 	block_count = blocks_per_chunk();
 	if (remaining_blocks < block_count) /* This is the final chunk */
 		block_count = remaining_blocks;
 	chunk->ci_block_count = cpu_to_le32(block_count);
 
-	free_count = block_count - count_used_blocks_in_chunk(dev, chunkno);
+	free_count = block_count - used_count;
 	chunk->ci_free_count = cpu_to_le32(free_count);
 
 	start += block_count;
@@ -440,8 +452,8 @@ static void make_ip_bitmap(void)
 	bmap_mark_as_used(bmap, main_dev->first_cib - sm_info.ip_base, main_dev->cib_count);
 	bmap_mark_as_used(bmap, tier2_dev->first_cib - sm_info.ip_base, tier2_dev->cib_count);
 	/* Allocation bitmap block */
-	bmap_mark_as_used(bmap, main_dev->first_chunk_bmap - sm_info.ip_base, main_dev->used_chunks_end);
-	bmap_mark_as_used(bmap, tier2_dev->first_chunk_bmap - sm_info.ip_base, tier2_dev->used_chunks_end);
+	bmap_mark_as_used(bmap, main_dev->first_chunk_bmap - sm_info.ip_base, main_dev->used_chunks);
+	bmap_mark_as_used(bmap, tier2_dev->first_chunk_bmap - sm_info.ip_base, tier2_dev->used_chunks);
 
 	apfs_writeall(bmap, sm_info.ip_bm_size, IP_BMAP_BASE);
 }
@@ -515,6 +527,7 @@ static void make_internal_pool(struct apfs_spaceman_phys *sm)
  */
 static void calculate_dev_info(struct device_info *dev, enum smdev which)
 {
+	memset(dev, 0, sizeof(*dev));
 	dev->block_count = which == APFS_SD_MAIN ? param->main_blkcnt : param->tier2_blkcnt;
 	dev->chunk_count = DIV_ROUND_UP(dev->block_count, blocks_per_chunk());
 	dev->cib_count = DIV_ROUND_UP(dev->chunk_count, chunks_per_cib());
@@ -533,6 +546,11 @@ static void calculate_dev_info(struct device_info *dev, enum smdev which)
 void set_spaceman_info(void)
 {
 	struct device_info *main_dev = NULL, *tier2_dev = NULL;
+	u32 i;
+
+	param->cpoint_desc_base = place_blocks(APFS_NX_BLOCK_NUM + 1, CPOINT_DESC_BLOCKS);
+	param->cpoint_data_base = place_blocks(CPOINT_DESC_BASE + CPOINT_DESC_BLOCKS, CPOINT_DATA_BLOCKS);
+	param->objects_base = place_blocks(CPOINT_DATA_BASE + CPOINT_DATA_BLOCKS, OBJECTS_BLOCKS);
 
 	main_dev = &sm_info.dev_info[APFS_SD_MAIN];
 	tier2_dev = &sm_info.dev_info[APFS_SD_TIER2];
@@ -552,7 +570,8 @@ void set_spaceman_info(void)
 	 */
 	sm_info.ip_bm_size = DIV_ROUND_UP(sm_info.ip_blocks, blocks_per_chunk());
 	sm_info.ip_bmap_blocks = 16 * sm_info.ip_bm_size;
-	sm_info.ip_base = IP_BMAP_BASE + sm_info.ip_bmap_blocks;
+	param->ip_bmap_base = place_blocks(param->objects_base + OBJECTS_BLOCKS, sm_info.ip_bmap_blocks);
+	sm_info.ip_base = place_blocks(IP_BMAP_BASE + sm_info.ip_bmap_blocks, sm_info.ip_blocks);
 
 	/* We have one xid for each of the ip bitmaps */
 	sm_info.bm_addr_off = BITMAP_XID_OFF + sizeof(__le64) * sm_info.ip_bm_size;
@@ -563,12 +582,20 @@ void set_spaceman_info(void)
 	else
 		tier2_dev->cib_addr_base_off = main_dev->cib_addr_base_off + main_dev->cib_count * sizeof(__le64);
 
-	/* Only the ip size matters, all other used blocks come before it */
-	main_dev->used_blocks_end = sm_info.ip_base + sm_info.ip_blocks;
-	main_dev->used_chunks_end = DIV_ROUND_UP(main_dev->used_blocks_end, blocks_per_chunk());
+	mark_as_used(main_dev, APFS_NX_BLOCK_NUM, 1);
+	mark_as_used(main_dev, CPOINT_DESC_BASE, CPOINT_DESC_BLOCKS);
+	mark_as_used(main_dev, CPOINT_DATA_BASE, CPOINT_DATA_BLOCKS);
+	/* The object maps, the volume superblock and its trees */
+	mark_as_used(main_dev, param->objects_base, fd_tier2 != -1 ? OBJECTS_BLOCKS : OBJECTS_BLOCKS - 2);
+	mark_as_used(main_dev, IP_BMAP_BASE, sm_info.ip_bmap_blocks);
+	mark_as_used(main_dev, sm_info.ip_base, sm_info.ip_blocks);
+	for (i = 0; i < param->avoid_count; ++i)
+		mark_as_used(main_dev, param->avoid[i].off, param->avoid[i].len);
+	main_dev->used_chunks = count_used_chunks(main_dev);
 	/* Tier 2 is empty except for block zero */
-	tier2_dev->used_blocks_end = fd_tier2 != -1 ? 1 : 0;
-	tier2_dev->used_chunks_end = fd_tier2 != -1 ? 1 : 0;
+	if (fd_tier2 != -1)
+		mark_as_used(tier2_dev, APFS_NX_BLOCK_NUM, 1);
+	tier2_dev->used_chunks = count_used_chunks(tier2_dev);
 
 	/*
 	 * Put the chunk bitmaps at the beginning of the internal pool, and
@@ -576,10 +603,10 @@ void set_spaceman_info(void)
 	 * same for the tier 2 device, if it exists.
 	 */
 	main_dev->first_chunk_bmap = sm_info.ip_base;
-	main_dev->first_cib = main_dev->first_chunk_bmap + main_dev->used_chunks_end;
+	main_dev->first_cib = main_dev->first_chunk_bmap + main_dev->used_chunks;
 	main_dev->first_cab = main_dev->first_cib + main_dev->cib_count;
 	tier2_dev->first_chunk_bmap = main_dev->first_cab + main_dev->cab_count;
-	tier2_dev->first_cib = tier2_dev->first_chunk_bmap + tier2_dev->used_chunks_end;
+	tier2_dev->first_cib = tier2_dev->first_chunk_bmap + tier2_dev->used_chunks;
 	tier2_dev->first_cab = tier2_dev->first_cib + tier2_dev->cib_count;
 }
 
@@ -605,9 +632,8 @@ void make_spaceman(u64 bno, u64 oid)
 	if (fd_tier2 != -1)
 		make_tier2_free_queue(&sm->sm_fq[APFS_SFQ_TIER2]);
 	make_internal_pool(sm);
-	make_main_alloc_bitmap();
-	if (fd_tier2 != -1)
-		make_tier2_alloc_bitmap();
+	make_alloc_bitmap(&sm_info.dev_info[APFS_SD_MAIN]);
+	make_alloc_bitmap(&sm_info.dev_info[APFS_SD_TIER2]);
 
 	set_object_header(&sm->sm_o, spaceman_size(), oid,
 			  APFS_OBJ_EPHEMERAL | APFS_OBJECT_TYPE_SPACEMAN,

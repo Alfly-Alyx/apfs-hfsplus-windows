@@ -531,6 +531,31 @@ static int do_reserve(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_
     return file_store(c, f, &x);
 }
 
+static int do_place(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t start, uint64_t count)
+{
+    struct file x;
+    struct phys p;
+    struct ext a;
+    uint64_t at;
+    int e = file_open(c, f, id, &x), used;
+    if (e) return e;
+    used = ap_all_used(c, start, count);
+    if (used <= 0) return used ? used : HFSP_E_INVAL;
+    if (f->quota && (f->s.used >= f->quota || count > f->quota - f->s.used)) return HFSP_E_NOSPACE;
+    for (at = start; at < start + count; at++) {        /* peu de blocs, et un volume presque vide */
+        e = phys_find(c, f, at, &p);
+        if (!e) return HFSP_E_EXIST;
+        if (e != HFSP_E_NOTFOUND) return e;
+    }
+    a.off = x.alloc; a.len = count * c->block_size; a.phys = start; a.crypto = f->key ? start : 0;
+    e = phys_new(c, f, start, count, x.stream);
+    if (!e) e = ext_join(c, f, x.stream, x.size, &a);
+    if (e) return e;
+    x.alloc += a.len;
+    f->s.used += count; f->s.alloced += count; f->dirty = 1;
+    return file_store(c, f, &x);
+}
+
 /* release : rendre aussi les blocs au-dela. */
 static int do_resize(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, int release, int *more)
 {
@@ -1170,6 +1195,13 @@ int apfs_reserve(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t byt
         return e;
     }
     return apfs_get(c, f, id, out);
+}
+
+int apfs_place(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t start, uint64_t count, struct apfs_info *out)
+{
+    int e = allowed(c, f);
+    if (!e) AP_RUN(c, e, do_place(c, f, id, start, count));
+    return e ? e : apfs_get(c, f, id, out);
 }
 
 int apfs_set_size(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t size, struct apfs_info *out)

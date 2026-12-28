@@ -1076,8 +1076,18 @@ static void refresh(struct fs_vol *v)
 }
 
 /* La racine commune des volumes d'un conteneur APFS n'existe pas sur le disque. */
+static int is_guard(const struct fs_vol *v, const struct fs_info *i) { return v->guard && i->id == v->guard && i->vol == v->guard_vol; }
+
 static int can_write(const struct fs_vol *v, const struct fs_info *i)
-{ return !v->writable || (v->type == FS_APFS && !i->vol) ? HFSP_E_READONLY : HFSP_OK; }
+{ return !v->writable || (v->type == FS_APFS && !i->vol) || is_guard(v, i) ? HFSP_E_READONLY : HFSP_OK; }
+
+/* L'element de ce nom peut-il etre retire ou remplace ? */
+static int can_drop(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len)
+{
+    struct fs_info i;
+    int e = can_write(v, dir);
+    return e || !v->guard || lookup(v, dir, name, len, &i, NULL, NULL) || !is_guard(v, &i) ? e : HFSP_E_READONLY;
+}
 
 int fs_can_write(const struct fs_vol *v, const struct fs_info *i)
 { return !can_write(v, i) && (v->type != FS_APFS || !v->u.a.fs[i->vol - 1].ro); }
@@ -1152,7 +1162,7 @@ int fs_create(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name,
 
 int fs_remove(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len)
 {
-    int e = can_write(v, dir);
+    int e = can_drop(v, dir, name, len);
     if (e) return e;
     e = v->type == FS_APFS ? apfs_remove(&v->u.a, vol_of(v, dir), dir->id, name, len)
                            : hfsp_remove(&v->u.h, (uint32_t)dir->id, name, len);
@@ -1163,8 +1173,8 @@ int fs_remove(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name,
 int fs_rename(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
               const struct fs_info *to, const uint16_t *nname, uint32_t nlen, int replace)
 {
-    int e = can_write(v, dir);
-    if (!e) e = can_write(v, to);
+    int e = can_drop(v, dir, name, len);
+    if (!e) e = can_drop(v, to, nname, nlen);
     if (e) return e;
     if (dir->vol != to->vol) return HFSP_E_UNSUPPORTED;     /* autre volume du conteneur : c'est une copie */
     e = v->type == FS_APFS ? apfs_rename(&v->u.a, vol_of(v, dir), dir->id, name, len, to->id, nname, nlen, replace)
@@ -1179,7 +1189,7 @@ int fs_trim(struct fs_vol *v, uint64_t *bytes)
 int fs_link(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
             const struct fs_info *to, const uint16_t *nname, uint32_t nlen)
 {
-    int e = can_write(v, dir);
+    int e = can_drop(v, dir, name, len);
     if (!e) e = can_write(v, to);
     if (e) return e;
     if (dir->vol != to->vol) return HFSP_E_UNSUPPORTED;
@@ -1317,6 +1327,7 @@ static int swap(struct fs_vol *v, const struct fs_info *in, const uint16_t *name
     int e = can_write(v, in);
     if (e) return e;
     e = lookup(v, in, name, nlen, out, NULL, NULL);
+    if (!e) e = can_write(v, out);
     if (e) return e;
     if (out->alias || out->compressed) return HFSP_E_NOTEMPTY;  /* contenu ailleurs que dans les donnees */
     if (v->type == FS_APFS) {
@@ -1413,5 +1424,73 @@ int fs_set_label(struct fs_vol *v, const uint16_t *name, uint32_t len)
     if (e) return e;
     e = v->type == FS_APFS ? apfs_set_label(&v->u.a, vol_of(v, &v->root), name, len) : hfsp_set_label(&v->u.h, name, len);
     if (!e) { memcpy(v->label, name, len * sizeof(*name)); v->label_len = (uint16_t)len; }
+    return e;
+}
+
+/* ---- zones de BitLocker ------------------------------------------------- */
+
+static const uint16_t guard_name[] = { '.','b','i','t','l','o','c','k','e','r','-','r','e','s','e','r','v','e' };
+#define GUARD_LEN (sizeof(guard_name) / sizeof(*guard_name))
+
+int fs_guard_make(struct fs_vol *v, const struct fs_zone *z, uint32_t n)
+{
+    struct fs_zone r[BITLOCKER_ZONES];
+    struct fs_info i;
+    uint64_t base = v->type == FS_APFS ? 0 : v->u.h.base;
+    uint32_t k, count = v->cs ? 0 : zones_blocks(z, n, base, v->block_size, v->total_blocks, r);
+    int e;
+    if (!count) return HFSP_E_UNSUPPORTED;
+    e = fs_create(v, &v->root, guard_name, GUARD_LEN, 0, &i);
+    for (k = 0; !e && k < count; k++) {
+        if (v->type == FS_APFS) {
+            struct apfs_info a;
+            e = resized_apfs(v, &i, &a, apfs_place(&v->u.a, vol_of(v, &i), i.id, r[k].off, r[k].len, &a));
+        } else {
+            struct hfsp_info h;
+            e = resized(v, &i, &h, hfsp_place(&v->u.h, (uint32_t)i.parent, (uint32_t)i.id, (uint32_t)r[k].off, (uint32_t)r[k].len, &h));
+        }
+    }
+    if (!e) e = fs_set_size(v, &i, i.alloc, 1);
+    i.locked = i.invisible = 1;
+    if (!e) e = fs_set_info(v, &i, HFSP_SET_LOCKED | HFSP_SET_HIDDEN);
+    return e ? e : fs_sync(v);
+}
+
+/* Les plages de ce fichier couvrent-elles toute la zone ? Elles sont peu nombreuses. */
+static int covers(struct fs_vol *v, const struct fs_map *m, uint64_t alloc, const struct fs_zone *z)
+{
+    uint64_t at = z->off, end = z->off + z->len, off, disk, run;
+    int more = 1;
+    while (at < end && more)
+        for (off = 0, more = 0; off < alloc; off += run) {
+            if (fs_map_offset(v, m, off, &disk, &run) || !run) return 0;
+            if (disk == FS_HOLE || at < disk || at - disk >= run) continue;
+            at = disk + run; more = 1;
+        }
+    return at >= end;
+}
+
+int fs_guard_check(struct fs_vol *v, const struct fs_zone *z, uint32_t n)
+{
+    struct fs_info dir = v->root, i;
+    struct fs_map m;
+    uint32_t k, vol = 0;
+    int e = HFSP_E_NOTFOUND, many = v->type == FS_APFS && !v->root.vol;     /* un conteneur APFS a pu recevoir d'autres volumes */
+    v->guard = 0;
+    if (v->broken || v->shut || v->cs || !n) return HFSP_E_UNSUPPORTED;
+    do {
+        if (many && vol >= v->u.a.nfs) return e;
+        if (many && vol_info(v, vol, &dir)) continue;
+        e = lookup(v, &dir, guard_name, GUARD_LEN, &i, NULL, NULL);
+        if (e) continue;
+        if (i.kind != HFSP_FILE || i.compressed || i.links > 1 || i.size != i.alloc) return HFSP_E_UNSUPPORTED;
+        e = fs_map_file(v, &i, &m);
+        if (e) return e;
+        for (k = 0; k < n && covers(v, &m, i.alloc, &z[k]); k++) {}
+        fs_map_free(v, &m);
+        if (k < n) return HFSP_E_UNSUPPORTED;
+        v->guard = i.id; v->guard_vol = i.vol;
+        return HFSP_OK;
+    } while (many && ++vol);
     return e;
 }

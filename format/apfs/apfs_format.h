@@ -11,6 +11,7 @@ struct apfsfmt_opts {
     uint8_t case_sensitive;
     uint64_t now_ns;            /* depuis 1970, GMT */
     uint8_t uuid[2][16];        /* conteneur et volume, aleatoires */
+    const struct fs_zone *avoid; uint32_t navoid;   /* comme dans hfsfmt_opts */
 };
 
 /* Un seul formatage a la fois (variables globales de mkapfs). Rend un code HFSP_E_*. */
