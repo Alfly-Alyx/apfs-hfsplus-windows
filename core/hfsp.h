@@ -23,7 +23,9 @@ enum hfsp_err {
     HFSP_E_NOSPACE = -9,
     HFSP_E_EXIST = -10,
     HFSP_E_NOTEMPTY = -11,
-    HFSP_E_READONLY = -12
+    HFSP_E_READONLY = -12,
+    HFSP_E_LOCKED = -13,      /* chiffre, et la cle n'a pas ete donnee */
+    HFSP_E_PASSWORD = -14     /* ce mot de passe n'est pas le bon */
 };
 
 #define HFSP_NAME_MAX   255

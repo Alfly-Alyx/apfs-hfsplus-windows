@@ -8,6 +8,7 @@
 #include <string.h>
 #include "../core/apfs_check.h"
 const char *__asan_default_options(void); const char *__asan_default_options(void) { return "detect_leaks=0"; }
+static const struct apfs_check_key *keys; static uint32_t nkeys;
 static uint8_t *d; static uint64_t sz, wrote; static int rep;
 struct wr { uint64_t o; uint32_t n; uint8_t *d; }; static struct wr *wl; static size_t nw, cw;
 static void add(uint64_t o, const void *b, uint32_t n)
@@ -29,6 +30,17 @@ int main(int a, char **v)
     fseek(f, 0, SEEK_END); sz = ftell(f); rewind(f); d = malloc(sz); b0 = malloc(sz);
     if (fread(d, 1, sz, f) != sz) return 9;
     fclose(f); memcpy(b0, d, sz);
+    if (getenv("CLE")) {            /* CLE=mot de passe : le volume chiffre est controle et repare aussi */
+        static struct apfs_check_key ring[100]; static struct apfs_ct c; uint32_t j;
+        if (!apfs_mount(&c, &ops, 0, sz)) {
+            for (j = 0; j < c.nfs; j++)
+                if (!apfs_find_key(&c, &c.fs[j], (const uint8_t *)getenv("CLE"), (uint32_t)strlen(getenv("CLE")), ring[r.nkeys].key)) memcpy(ring[r.nkeys++].volume, c.fs[j].uuid, 16);
+            apfs_unmount(&c);
+        }
+        keys = ring; nkeys = r.nkeys; printf("  %u cles\n", nkeys);
+        if (getenv("FAUSSE")) for (j = 0; j < nkeys; j++) ring[j].key[3] ^= 1;
+    }
+    r.keys = keys; r.nkeys = nkeys;
     rep = a > 2 && v[2][0] == 'r'; r.repair = rep; r.sector = 512; r.now = 1800000000000000000ll; r.say = say;
     e = apfs_check(&ops, 0, sz, &r);
     printf("%s : e=%d trouve %u reste %u ; %u fichiers %u dossiers ; %llu ecrits\n", v[1], e, r.found, r.left, r.files, r.folders, (unsigned long long)wrote);
@@ -43,7 +55,7 @@ int main(int a, char **v)
             for (j = 0; j < s; j++) if (L[j].n) memcpy(d + L[j].o, L[j].d, L[j].n);
             for (; j <= cut; j++) for (q = 0; q < L[j].n; q += 512) if (rand() & 1) memcpy(d + L[j].o + q, L[j].d + q, 512);
             wl = 0; nw = cw = 0;
-            memset(&r, 0, sizeof r); r.repair = 1; r.sector = 512; r.now = 1800000000000000000ll; r.say = say; r.say_ctx = d;
+            memset(&r, 0, sizeof r); r.keys = keys; r.nkeys = nkeys; r.repair = 1; r.sector = 512; r.now = 1800000000000000000ll; r.say = say; r.say_ctx = d;
             e = apfs_check(&ops, 0, sz, &r);
             if (e || r.left || r.files < F || r.folders < D) { badc++; printf("COUPURE %zu/%zu : e=%d reste %u fichiers %u/%u dossiers %u/%u\n", cut, N, e, r.left, r.files, F, r.folders, D); }
             for (j = 0; j < nw; j++) free(wl[j].d);

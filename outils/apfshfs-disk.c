@@ -81,6 +81,13 @@ static void OneFile(const wchar_t *Path)
     CloseHandle(h);
 }
 
+/* Dossier non parcouru. Un volume verrouille, a cote d'autres volumes du meme disque, n'est pas un echec. */
+static void Unlisted(const wchar_t *Path, DWORD e)
+{
+    if (e == ERROR_FILE_ENCRYPTED) wprintf(T(L"  verrouille : %ls\n", L"  locked: %ls\n"), Path + 4);
+    else { Sum.Failed++; Fail(Path, e); }
+}
+
 /* Les liens symboliques et les jonctions ne sont pas suivis. */
 static void Folder(const wchar_t *Path)
 {
@@ -92,7 +99,7 @@ static void Folder(const wchar_t *Path)
     swprintf(Sub, n + MAX_PATH + 3, L"%ls\\*", Path);
     f = FindFirstFileW(Sub, &d);
     if (f == INVALID_HANDLE_VALUE) {
-        if (GetLastError() != ERROR_FILE_NOT_FOUND) { Sum.Failed++; Fail(Path, GetLastError()); }
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) Unlisted(Path, GetLastError());
         free(Sub);
         return;
     }
@@ -102,7 +109,7 @@ static void Folder(const wchar_t *Path)
         if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) Folder(Sub);
         else OneFile(Sub);
     } while (FindNextFileW(f, &d));
-    if (GetLastError() != ERROR_NO_MORE_FILES) { Sum.Failed++; Fail(Path, GetLastError()); }
+    if (GetLastError() != ERROR_NO_MORE_FILES) Unlisted(Path, GetLastError());
     FindClose(f);
     free(Sub);
 }
@@ -255,9 +262,9 @@ static int Run(const wchar_t *Name, const wchar_t *Volume, const wchar_t *Root, 
         wprintf(T(L"TRIM : %llu Mo libres signales au disque.\n", L"TRIM: %llu MB of free space reported to the disk.\n"), r.Bytes >> 20);
         return 0;
     }
-    if (Auto && GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, &n, NULL, 0) && (n & FILE_READ_ONLY_VOLUME)) {
+    if (Mode != L'A' && GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, &n, NULL, 0) && (n & FILE_READ_ONLY_VOLUME)) {
         CloseHandle(h);
-        return 0;
+        return Auto ? 0 : Stop(L"Defragmentation", ERROR_WRITE_PROTECT);
     }
     CloseHandle(h);
     if (!Privilege(L"SeManageVolumePrivilege")) return Stop(T(L"Droits d'administrateur necessaires", L"Administrator rights required"), ERROR_PRIVILEGE_NOT_HELD);
@@ -283,6 +290,8 @@ static int Run(const wchar_t *Name, const wchar_t *Volume, const wchar_t *Root, 
 static int Lower(const void *a, const void *b)
 { DWORD x = *(const DWORD *)a, y = *(const DWORD *)b; return x < y ? -1 : x > y; }
 
+#define NO_DISK 0xffffffffu
+
 /* Une seule optimisation a la fois par disque physique, tous volumes et tous lancements confondus. Le nom du verrou et
  * l'ordre croissant sont communs aux pilotes qui travaillent avec VolFormat ; le defrag de Windows ne le connait pas. */
 static int Optimize(const wchar_t *Name, const wchar_t *Volume, const wchar_t *Root, wchar_t Mode, BOOL Auto)
@@ -297,13 +306,19 @@ static int Optimize(const wchar_t *Name, const wchar_t *Volume, const wchar_t *R
     if (h == INVALID_HANDLE_VALUE) return Auto ? 0 : Stop(Name, GetLastError());
     if (!DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &x, sizeof(x), &n, NULL)) rc = GetLastError();
     CloseHandle(h);
+    if (rc == ERROR_INVALID_FUNCTION || rc == ERROR_NOT_SUPPORTED) {    /* volume sans disque connu, comme un conteneur de VeraCrypt : un verrou pour tous */
+        rc = 0;
+        x.v.NumberOfDiskExtents = 1;
+        x.v.Extents[0].DiskNumber = NO_DISK;
+    }
     if (rc) return Auto ? 0 : Stop(Name, rc);
     for (i = 0; i < x.v.NumberOfDiskExtents; i++) Disk[i] = x.v.Extents[i].DiskNumber;
     qsort(Disk, x.v.NumberOfDiskExtents, sizeof(*Disk), Lower);
     for (i = 0; i < x.v.NumberOfDiskExtents && !Busy && !rc; i++) {
         wchar_t Text[64];
         if (i && Disk[i] == Disk[i - 1]) continue;
-        swprintf(Text, 64, L"Global\\VolFormatOptimize-Disk%lu", (unsigned long)Disk[i]);
+        if (Disk[i] == NO_DISK) wcscpy(Text, L"Global\\VolFormatOptimize-NoDisk");
+        else swprintf(Text, 64, L"Global\\VolFormatOptimize-Disk%lu", (unsigned long)Disk[i]);
         h = CreateMutexW(NULL, FALSE, Text);
         if (!h) { rc = GetLastError(); Busy = rc == ERROR_ACCESS_DENIED; break; }
         n = WaitForSingleObject(h, 0);

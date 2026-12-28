@@ -17,6 +17,7 @@
 #define T_FS        13u
 #define T_REAPER    17u
 #define O_PHYSICAL  0x40000000u
+#define O_CRYPT     0x10000000u         /* noeud chiffre */
 #define O_EPHEMERAL 0x80000000u
 
 #define K_SNAPNAME  11u                 /* arbre des instantanes */
@@ -25,6 +26,7 @@
 #define K_XATTR     4u
 #define K_SIBLING   5u
 #define K_DSTREAM   6u
+#define K_CRYPTO    7u                  /* etat de chiffrement : celui de tout le volume a pour numero CRYPTO_SOFT */
 #define K_EXTENT    8u
 #define K_DREC      9u
 #define K_DIRSTATS  10u
@@ -32,6 +34,9 @@
 
 #define ID_MASK     0x0fffffffffffffffull
 #define LEN_MASK    0x00ffffffffffffffull
+#define EXT_TWEAK   (1ull << 56)        /* plage chiffree : son numero de cle est une position de chiffrement */
+#define EXT_AHEAD   (2ull << 56)        /* plage reservee au-dela de la taille */
+#define CRYPTO_SOFT 4ull                /* cle de tout le volume, note dans les flux d'un volume chiffre par logiciel */
 #define HASH_MASK   0xfffffc00u
 #define NODE_HEAD   56u
 #define NODE_FOOT   40u
@@ -85,7 +90,13 @@ struct ap_pos { uint8_t state, depth; uint16_t idx[APFS_DEPTH_MAX]; };
 
 /* Pointeurs rendus : valables jusqu'au prochain appel qui lit un bloc. */
 int  ap_block(struct apfs_ct *c, uint64_t block, uint32_t type, const uint8_t **out);
+/* Noeud d'un volume chiffre : key le dechiffre ; nulle : bloc en clair. */
+int  ap_block_key(struct apfs_ct *c, const struct xts_key *key, uint64_t block, uint32_t type, const uint8_t **out);
 void ap_cache_drop(struct apfs_ct *c, uint64_t block);
+int  ap_fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid);
+/* Places des trousseaux des volumes (debut, longueur en blocs), selon celui du conteneur. */
+int  ap_bag_runs(struct apfs_ct *c, uint64_t (*runs)[2], uint32_t max, uint32_t *n);
+void ap_key_drop(struct apfs_ct *c, struct apfs_fs *f);
 uint64_t ap_checksum(const uint8_t *b, uint32_t size);
 int  ap_is_nxsb(const uint8_t *b, uint32_t size);
 int  ap_node(struct apfs_ct *c, const struct ap_tree *t, uint64_t ref, uint32_t level, int root, const uint8_t **out);
@@ -122,7 +133,8 @@ int  ap_to_utf8(const uint16_t *name, uint32_t len, uint8_t *out, uint32_t max, 
 
 /* ---- transactions ------------------------------------------------------- */
 
-struct ap_page { struct ap_page *next, *hnext; uint64_t block; uint8_t *data; uint32_t op; uint8_t raw, dead; };
+/* key : a chiffrer en l'ecrivant ; la page, elle, reste en clair. */
+struct ap_page { struct ap_page *next, *hnext; uint64_t block; uint8_t *data; const struct xts_key *key; uint32_t op; uint8_t raw, dead; };
 struct ap_undo { struct ap_page *p; uint8_t *old; uint8_t dead; };      /* old nul : page nee dans l'operation */
 struct ap_range { uint64_t xid, start, len; };
 struct ap_list { struct ap_range *r; uint32_t n, cap; };

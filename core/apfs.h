@@ -6,6 +6,7 @@
 #ifndef APFS_H
 #define APFS_H
 #include "hfsp.h"
+#include "crypt.h"
 
 #define APFS_ROOT_ID     2u
 #define APFS_DEPTH_MAX   12
@@ -17,8 +18,9 @@
 /* Lecture d'un dossier : dernier nom rendu. A zero au depart. */
 struct apfs_dirpos { uint32_t num; uint8_t name[1024]; };
 
-struct apfs_run { uint64_t off, disk, len; };       /* octets ; disk = APFS_HOLE : zeros */
-struct apfs_map { uint32_t nruns, cap; struct apfs_run *runs; };
+/* octets ; disk = APFS_HOLE : zeros. tweak : volume chiffre, position qu'avait le premier bloc quand il a ete chiffre. */
+struct apfs_run { uint64_t off, disk, len, tweak; };
+struct apfs_map { uint32_t nruns, cap, block_size; const struct xts_key *key; struct apfs_run *runs; };  /* key nulle : en clair */
 
 /* Ce qu'une operation annulee doit retrouver. Blocs, puis compteurs du volume. */
 struct apfs_fs_state {
@@ -40,6 +42,7 @@ struct apfs_fs {
     uint8_t prealloc;           /* les plages au-dela de la taille portent un drapeau */
     uint8_t dirty, relabel;
     uint8_t strange;            /* utilise une fonction inconnue ici : jamais modifie, ni annonce abime, ni repare */
+    struct xts_key *key;        /* volume chiffre et deverrouille */
     struct apfs_where *map;     /* verification seulement */
     uint32_t nmap;
     uint64_t snaps;             /* arbre des instantanes */
@@ -105,7 +108,22 @@ int  apfs_name(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t *pare
 int  apfs_read_link(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint8_t *out, uint32_t max, uint32_t *len);
 int  apfs_map_file(struct apfs_ct *c, struct apfs_fs *f, const struct apfs_info *i, struct apfs_map *m);
 void apfs_map_free(struct apfs_ct *c, struct apfs_map *m);
-int  apfs_map_offset(const struct apfs_map *m, uint64_t off, uint64_t *disk, uint64_t *run);
+/* tweak : voir apfs_run ; numero du bloc qui contient off. */
+int  apfs_map_offset(const struct apfs_map *m, uint64_t off, uint64_t *disk, uint64_t *run, uint64_t *tweak);
+
+/* ---- volumes chiffres --------------------------------------------------
+ *
+ * Un volume chiffre par mot de passe a pour erreur HFSP_E_LOCKED tant que sa cle n'est pas donnee ; rien n'est alors lu ni ecrit
+ * chez lui. Deverrouille, il se lit comme un autre, mais les donnees des fichiers restent a dechiffrer par l'appelant :
+ * xts_decrypt(f->key, tweak * (block_size / XTS_SECTOR) + ..., ...). pass : UTF-8, jamais garde.
+ */
+int  apfs_unlock(struct apfs_ct *c, struct apfs_fs *f, const uint8_t *pass, uint32_t plen);
+/* Les deux temps d'apfs_unlock. Le premier, long expres (PBKDF2), ne change rien. HFSP_E_PASSWORD : ce mot de passe n'ouvre rien ;
+ * HFSP_E_UNSUPPORTED : la cle ne depend d'aucun mot de passe. */
+int  apfs_find_key(struct apfs_ct *c, const struct apfs_fs *f, const uint8_t *pass, uint32_t plen, uint8_t key[32]);
+int  apfs_set_key(struct apfs_ct *c, struct apfs_fs *f, const uint8_t key[32]);
+/* Indice laisse par le proprietaire, en UTF-8. HFSP_E_NOTFOUND : aucun. */
+int  apfs_hint(struct apfs_ct *c, const struct apfs_fs *f, uint8_t *out, uint32_t max, uint32_t *len);
 
 /* ---- ecriture ---------------------------------------------------------
  *

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Acces au disque sous-jacent. Tous synchrones. */
 #include "hfspfs.h"
+#include "../core/bitlocker.h"
 
 static NTSTATUS NTAPI HfspDone(PDEVICE_OBJECT Dev, PIRP Irp, PVOID Event)
 {
@@ -87,6 +88,48 @@ NTSTATUS HfspDiskWrite(PDEVICE_OBJECT Target, ULONGLONG Off, const VOID *Buf, UL
     return Status;
 }
 
+NTSTATUS HfspDiskOpen(PHFSP_VCB Vcb, const struct xts_key *Key, uint64_t Unit, ULONGLONG Disk, PIRP Irp, PUCHAR Va, ULONG MdlOff,
+                      ULONG Len, ULONG Room)
+{
+    ULONG Mask = max(Vcb->Sector, XTS_SECTOR) - 1, Head = (ULONG)Disk & Mask, Whole = (Head + Len + Mask) & ~Mask;
+    PUCHAR Buf;
+    NTSTATUS Status;
+    if (!Head && Whole <= Room) {
+        Status = HfspDiskMdl(Vcb->Target, Disk, Irp->MdlAddress, MdlOff, Whole, FALSE, FALSE);
+        if (NT_SUCCESS(Status)) xts_decrypt(Key, Unit, Va, Whole);
+        return Status;
+    }
+    Buf = HfspAlloc(Whole);
+    if (!Buf) return STATUS_INSUFFICIENT_RESOURCES;
+    Status = HfspDiskRead(Vcb->Target, Vcb->Sector, Disk - Head, Buf, Whole, FALSE);
+    if (NT_SUCCESS(Status)) {
+        xts_decrypt(Key, Unit - Head / XTS_SECTOR, Buf, Whole);
+        RtlCopyMemory(Va, Buf + Head, Len);
+    }
+    HfspFree(Buf);
+    return Status;
+}
+
+NTSTATUS HfspDiskSeal(PHFSP_VCB Vcb, const struct xts_key *Key, uint64_t Unit, ULONGLONG Disk, const UCHAR *Va, ULONG Len)
+{
+    ULONG Step = min(Len, 4 * HFSP_SPARE), Done = 0, n;
+    PUCHAR Own = HfspAlloc(Step), Buf = Own;
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (!Own) {                         /* Windows ecrit ses pages pour liberer de la memoire : il faut pouvoir continuer sans */
+        Step = min(Len, HFSP_SPARE);
+        Buf = Vcb->Spare;
+        KeWaitForSingleObject(&Vcb->SpareFree, Executive, KernelMode, FALSE, NULL);
+    }
+    for (; Done < Len && NT_SUCCESS(Status); Done += n) {
+        n = min(Step, Len - Done);
+        RtlCopyMemory(Buf, Va + Done, n);
+        xts_encrypt(Key, Unit + Done / XTS_SECTOR, Buf, n);
+        Status = HfspDiskWrite(Vcb->Target, Disk + Done, Buf, n, FALSE);
+    }
+    if (Own) HfspFree(Own); else KeSetEvent(&Vcb->SpareFree, IO_NO_INCREMENT, FALSE);
+    return Status;
+}
+
 /* Vide le cache du disque. Certains supports ne connaissent pas cette demande : rien a vider. */
 static NTSTATUS DiskFlush(PDEVICE_OBJECT Target)
 {
@@ -143,6 +186,46 @@ VOID HfspProbeDisk(PHFSP_VCB Vcb)
     DEVICE_SEEK_PENALTY_DESCRIPTOR s;
     Vcb->Trim = !Global.NoTrim && Property(Vcb->Target, StorageDeviceTrimProperty, &t, sizeof(t)) && t.TrimEnabled;
     Vcb->Seeks = Property(Vcb->Target, StorageDeviceSeekPenaltyProperty, &s, sizeof(s)) && s.IncursSeekPenalty;
+}
+
+/* Voir is_bitlocker. Sans disque connu (conteneur de VeraCrypt) ou illisible : non. */
+BOOLEAN HfspUnderBitLocker(PDEVICE_OBJECT Target)
+{
+    ULONG Room = FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + 32 * sizeof(DISK_EXTENT), i;
+    VOLUME_DISK_EXTENTS *x = HfspAlloc(Room);
+    PUCHAR First = NULL;
+    BOOLEAN Found = FALSE;
+    if (!x) return FALSE;
+    First = ExAllocatePoolWithTag(NonPagedPoolNx, PAGE_SIZE, HFSP_TAG);      /* page entiere : alignee pour tous les disques */
+    if (First && NT_SUCCESS(HfspIoctl(Target, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, x, Room)))
+        for (i = 0; i < x->NumberOfDiskExtents && !Found; i++) {
+            WCHAR Text[48];
+            UNICODE_STRING Name = { 0, sizeof(Text), Text }, Digits = { 0, 12 * sizeof(WCHAR), Text + 32 };
+            PFILE_OBJECT Fo;
+            PDEVICE_OBJECT Disk;
+            IO_STATUS_BLOCK Iosb;
+            KEVENT Event;
+            PIRP Irp;
+            NTSTATUS Status = STATUS_INSUFFICIENT_RESOURCES;
+            (VOID)RtlIntegerToUnicodeString(x->Extents[i].DiskNumber, 10, &Digits);
+            Name.MaximumLength = 32 * sizeof(WCHAR);
+            (VOID)RtlAppendUnicodeToString(&Name, L"\\??\\PhysicalDrive");
+            (VOID)RtlAppendUnicodeStringToString(&Name, &Digits);
+            /* Lire des attributs n'ouvre que le disque : aucun systeme de fichiers n'est cherche dessus. */
+            if (!NT_SUCCESS(IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &Fo, &Disk))) continue;
+            KeInitializeEvent(&Event, NotificationEvent, FALSE);
+            Irp = IoBuildSynchronousFsdRequest(IRP_MJ_READ, Disk, First, 4096, &x->Extents[i].StartingOffset, &Event, &Iosb);
+            if (Irp) {
+                IoGetNextIrpStackLocation(Irp)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+                Status = IoCallDriver(Disk, Irp);
+                if (Status == STATUS_PENDING) { KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL); Status = Iosb.Status; }
+            }
+            Found = NT_SUCCESS(Status) && is_bitlocker(First);
+            ObDereferenceObject(Fo);
+        }
+    if (First) ExFreePoolWithTag(First, HFSP_TAG);
+    HfspFree(x);
+    return Found;
 }
 
 /* Envoie l'IRP au disque et attend ; l'IRP reste a terminer par l'appelant. */

@@ -9,17 +9,29 @@ Découpage d'après Ext4Fsd ; tables Unicode adaptées de Linux (`fs/hfsplus`).
 - `core/` : lecture, écriture et journal, sans appel au système (compilée aussi sous Linux pour les tests).
 - `driver/` : pilote. `HKLM\SYSTEM\CurrentControlSet\Services\apfshfsd\Parameters`, `ReadOnly` = 1 (DWORD) : aucune écriture.
 - `format/` : `apfshfs-format.dll`, bibliothèque pour VolFormat ; `format/volformat/` vient de VolFormat (MIT) ; `format/apfs/` vient d'apfsprogs (mkapfs, GPL-2.0).
-- `outils/` : `apfshfs-disk.exe` (entretien) et les DLL de chkdsk ; `setup/` : installateur.
+- `format/commande.c` : `uapfscrypt.dll`, pour la commande `format` de Windows (volumes APFS chiffrés).
+- `outils/` : `apfshfs-disk.exe` (entretien), les DLL de chkdsk et `apfshfs-menu.dll` (clic droit) ; `setup/` : installateur.
 - `tests/` : images, pannes simulées, et essai complet sous Windows (`tests/github`, `tests/vm`).
 
 Compiler : `./build.sh` (clang, mingw-w64) ; `ESSAI=1` ajoute les traces et réglages d'essai, à ne pas distribuer.
 Essai sous Windows : `tests/github/lancer.sh DOSSIER_DU_KIT` pousse un kit seul dans la branche `essais`, qui lance une
-machine `windows-2022` de GitHub (environ 2 minutes ; le double est décompté).
+machine `windows-2022` de GitHub (gratuite pour un dépôt public ; quelques minutes).
 
 ## Formater
 Le formatage passe par [VolFormat](https://github.com/Alfly-Alyx/VolFormat). `apfshfs-format.dll` y ajoute
 APFS, APFS case-sensitive, HFS+, HFS+ journaled, HFSX, HFSX journaled et HFS.
 Pour ajouter un format : une fonction de création, une de relecture et une ligne dans `Formats[]`.
+
+## Volumes chiffrés
+- **Déverrouiller, verrouiller** : clic droit sur le lecteur, « Déverrouiller... » ou « Verrouiller ». Le mot de passe se tape dans la fenêtre de Windows ; il n'est jamais gardé, ni écrit dans un journal. Il suffit, sans être administrateur. Le volume reste ensuite ouvert pour tous les comptes du PC, jusqu'à ce qu'il soit verrouillé, éjecté, ou que Windows s'arrête.
+- **Verrouillé**, un volume montre son nom et sa taille ; l'ouvrir rend l'erreur 6002 et rien n'y est écrit. **Déverrouillé**, il se lit, s'écrit, se répare et s'optimise comme un autre.
+- **Créer** un volume APFS chiffré : `format X: /fs:APFSCRYPT /q /v:Nom` en administrateur. Le mot de passe est demandé deux fois ; perdu, il ne se retrouve pas. Un volume existant ne peut pas être chiffré ici.
+- **APFS** : mot de passe seulement. Un volume dont la clé est liée à la puce d'un Mac ne peut pas être déverrouillé.
+- **HFS+ sous CoreStorage** (disque externe chiffré par un ancien macOS) : se déverrouille, se lit, s'écrit et se répare ; ne se crée pas ici. Les structures de CoreStorage ne sont jamais modifiées. Un disque de démarrage chiffré, un disque Fusion, un groupe de plusieurs disques ou une conversion en cours restent fermés (erreur 50), sans que rien y soit écrit. Au-delà de 1 Tio, ou si la carte du volume ne peut pas être confirmée, le volume est en lecture seule.
+- **VeraCrypt** : un volume APFS, HFS+ ou HFS dans un conteneur ou une partition déjà ouverts par VeraCrypt fonctionne comme sur un disque ordinaire, arrachage compris. VeraCrypt ne transmet pas TRIM pour un conteneur dans un fichier.
+- **BitLocker** réserve dans chaque volume des zones que nos formats n'évitent pas encore. Formater un volume protégé par BitLocker depuis VolFormat est donc refusé ; la commande `format` de Windows, elle, retire d'abord BitLocker. S'il contient déjà un volume APFS, HFS+ ou HFS, celui-ci est en lecture seule, et la réparation, la défragmentation et le TRIM sont refusés.
+
+Programmes : les demandes `FSCTL_HFSP_*` sont décrites dans `driver/demandes.h`.
 
 ## Entretien : apfshfs-disk.exe
 `apfshfs-disk X:` choisit seul : TRIM sur un SSD, défragmentation sur un disque à plateaux. `/A` analyse, `/D` défragmente,
@@ -44,7 +56,7 @@ Quand un volume est abîmé, Windows peut proposer « Analyser et réparer », p
 l'état du volume au driver, puis charge « U » + le nom du système de fichiers + « .dll » depuis System32 : l'installateur y place donc les trois DLL.
 Le driver écrit aussi l'évènement 55 dans le journal Système, une fois par montage. Même un volume trop abîmé pour être lu est annoncé ainsi : ses dossiers rendent une erreur, et la réparation reste possible.
 
-Rien n'est annoncé, et la réparation refuse d'écrire, quand le volume utilise une fonction que ce driver ne connaît pas (chiffrement, volume scellé, Fusion, journal externe, option inconnue), ou quand un ancien en-tête APFS, HFS+ ou HFS est resté sous autre chose : RAID ou LVM de Linux, LUKS, BitLocker, NTFS, FAT, exFAT, ReFS, ext, XFS, Btrfs, F2FS, ZFS, bcache, mémoire d'échange... Un tel reste n'est pas monté non plus. Seuls les signatures et les types de partition connus se reconnaissent ainsi : avant de réparer un disque que Windows dit abîmé, vérifiez que c'est encore un disque APFS ou HFS+.
+Rien n'est annoncé, et la réparation refuse d'écrire, quand le volume utilise une fonction que ce driver ne connaît pas (chiffrement autre que par mot de passe, volume scellé, Fusion, journal externe, option inconnue), ou quand un ancien en-tête APFS, HFS+ ou HFS est resté sous autre chose : RAID ou LVM de Linux, LUKS, BitLocker, NTFS, FAT, exFAT, ReFS, ext, XFS, Btrfs, F2FS, ZFS, bcache, mémoire d'échange... Un tel reste n'est pas monté non plus. Seuls les signatures et les types de partition connus se reconnaissent ainsi : avant de réparer un disque que Windows dit abîmé, vérifiez que c'est encore un disque APFS ou HFS+.
 VolFormat se servira de l'évènement pour poser la question quand Windows ne la
 pose pas ; pas encore dans une version publiée.
 
@@ -66,8 +78,8 @@ le relire : après un arrachage, rebrancher d'abord le disque ici.
 APFS n'a pas de journal : chaque validation écrit un nouveau point de contrôle, l'ancien reste valable jusque-là.
 
 ## Limites
-- Essayé seulement sous Windows Server 2022 et sur des images de disque : ni Windows 10 ou 11, ni vrai disque, ni Mac.
-- APFS non pris en charge : volumes chiffrés (FileVault), scellés (système de macOS) et disques Fusion. Rien n'y est écrit. Un conteneur à plusieurs volumes apparaît comme une seule lettre, un dossier par volume.
+- Essayé seulement sous Windows Server 2022 et sur des images de disque : ni Windows 10 ou 11, ni vrai disque. macOS 15 et 26 relisent sans erreur les images écrites ici.
+- APFS non pris en charge : volumes scellés (système de macOS) et disques Fusion. Rien n'y est écrit. Un conteneur à plusieurs volumes apparaît comme une seule lettre, un dossier par volume.
 - Volume APFS avec instantanés : il s'écrit et se répare, et ce que gardent les instantanés n'est jamais modifié. Si la description
   des instantanés est elle-même abîmée, le volume est seulement contrôlé, pas réparé.
 - Volume HFS+ mal démonté sans journal utilisable : lecture seule jusqu'à sa réparation (`apfshfs-disk X: /F`).

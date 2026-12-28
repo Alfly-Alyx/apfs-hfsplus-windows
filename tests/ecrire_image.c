@@ -6,6 +6,7 @@
  * une coupure rejoue le debut, puis un sous-ensemble au hasard des secteurs
  * ecrits depuis le dernier flush. Le volume remonte doit alors montrer
  * exactement l'etat d'une validation, celle d'avant ou celle en cours.
+ * MDP=motdepasse : deverrouille d'abord le volume VOLUME (image d'essai).
  * L'image est reecrite a la fin ; IMAGE.coupN pour les coupures (fsck a part).
  */
 #include <stdio.h>
@@ -89,6 +90,22 @@ static struct fs_info at_(uint64_t id, int parent)
 { struct fs_info i; memset(&i, 0, sizeof(i)); i.id = id; i.vol = vol.type == FS_APFS ? numero : 0; if (parent >= 0) i.parent = m[parent].cnid; return i; }
 static struct fs_info *D(uint64_t id) { static struct fs_info t[4]; static int k; k = (k + 1) & 3; t[k] = at_(id, -1); return &t[k]; }
 
+static int mount_(void)
+{
+    const char *mdp = getenv("MDP");
+    int e = fs_mount(&vol, &ops, NULL, size);
+    if (!e && mdp) e = fs_unlock(&vol, numero, (const uint8_t *)mdp, (uint32_t)strlen(mdp));
+    return e;
+}
+/* Donnees d'un fichier : n octets a off, lus en d. b doit pouvoir contenir la fin du dernier secteur. */
+static void rdd(struct fs_vol *v, const struct fs_map *map, uint64_t off, uint64_t d, void *b, uint32_t n)
+{
+    uint64_t unit; const struct xts_key *key = fs_map_key(v, map, off, &unit);
+    if (key) n = (n + 511) & ~511u;
+    rd(NULL, d, b, n);
+    if (key) xts_decrypt(key, unit, b, n);
+}
+
 static int write_range(struct fs_info *i, uint32_t seed, uint64_t from, uint64_t to)
 {
     struct fs_map map; uint8_t b[8192]; int e = fs_map_file(&vol, i, &map);
@@ -100,6 +117,7 @@ static int write_range(struct fs_info *i, uint32_t seed, uint64_t from, uint64_t
         if (n > run) n = (uint32_t)run;
         if (n > to - from) n = (uint32_t)(to - from + sec - 1) / sec * sec;
         for (k = 0; k < n; k++) b[k] = pat(seed, from + k);
+        { uint64_t unit; const struct xts_key *key = fs_map_key(&vol, &map, from, &unit); if (key) xts_encrypt(key, unit, b, n); }
         e = wt(NULL, d, b, n); if (e) break;
         from += n;
     }
@@ -132,7 +150,7 @@ static int gather(void)
             if ((e = fs_map_offset(&vol, &map, off, &d, &run))) DIE("carte apres rassemblement %d", e);
             if (n > run) n = (uint32_t)run;
             if (n > m[i].size - off) n = (uint32_t)(m[i].size - off);
-            rd(NULL, d, b, n);
+            rdd(&vol, &map, off, d, b, n);
             for (q = 0; q < n; q++) if (b[q] != pat(m[i].seed, off + q)) DIE("carte perimee apres rassemblement");
             off += n;
         }
@@ -269,7 +287,7 @@ static int compare(struct fs_vol *v, const struct obj *o, int n, int say)
                 uint64_t d, run; uint32_t k, c;
                 if (fs_map_offset(v, &map, off, &d, &run)) { bad++; break; }
                 c = run < 65536 ? (uint32_t)run : 65536; if (c > inf.size - off) c = (uint32_t)(inf.size - off);
-                if (d == FS_HOLE) memset(b, 0, c); else rd(NULL, d, b, c);
+                if (d == FS_HOLE) memset(b, 0, c); else rdd(v, &map, off, d, b, c);
                 for (k = 0; k < c && b[k] == pat(o[i].seed, off + k); k++) {}
                 if (k < c) { bad++; if (say) fprintf(stderr, "contenu %d a %llu\n", i, (unsigned long long)off + k); break; }
                 off += c;
@@ -313,7 +331,8 @@ int main(int c, char **v)
     disk = malloc(size); base0 = malloc(size); if (fread(disk, 1, size, f) != size) return 2; fclose(f); memcpy(base0, disk, size);
     rs = strtoull(v[2], NULL, 10) * 77777 + 5; ops_n = atol(v[3]); cuts = atol(v[4]); if (c > 5) close_ = atoi(v[5]);
     if (getenv("SECTEUR")) sec = (uint32_t)atoi(getenv("SECTEUR"));
-    if ((e = fs_mount(&vol, &ops, NULL, size))) DIE("montage %d", e);
+    if (getenv("VOLUME")) numero = (uint32_t)atoi(getenv("VOLUME"));
+    if ((e = mount_())) DIE("montage %d", e);
     if ((e = fs_rw_begin(&vol, sec, 134435288000000000ull, 3600))) DIE("ouverture en ecriture %d", e);
     if (ops_n == 1) {                           /* un seul parcours, en supprimant ce qui est rendu ; et le nom du volume */
         static const uint16_t l[] = { 'N', 'o', 'u', 'v', 0xe9 };
@@ -333,7 +352,6 @@ int main(int c, char **v)
         f = fopen(v[1], "r+b"); fwrite(disk, 1, size, f); fclose(f);
         return e != 0;
     }
-    if (getenv("VOLUME")) numero = (uint32_t)atoi(getenv("VOLUME"));
     plain = vol.type == FS_HFSP && vol.u.h.plain; nobj = 1; m[0].used = 1; m[0].dir = 1; m[0].cnid = 2;
     if (getenv("MORCEAUX")) { logging = 0; crumble(atoi(getenv("MORCEAUX"))); memcpy(base0, disk, size); }
     logging = cuts > 0; snap();
@@ -375,7 +393,7 @@ int main(int c, char **v)
     if (close_ && (e = fs_rw_end(&vol))) DIE("fermeture %d", e);
     if (cuts) snap();
     fs_unmount(&vol);
-    if (fs_mount(&vol, &ops, NULL, size) || (close_ && (vol.unclean || vol.damaged)) || (close_ && compare(&vol, m, nobj, 1))) DIE("relecture");
+    if (mount_() || (close_ && (vol.unclean || vol.damaged)) || (close_ && compare(&vol, m, nobj, 1))) DIE("relecture");
     fs_unmount(&vol);
     for (i = 0, e = 0; i < nobj; i++) e += m[i].used;
     printf("%ld operations, %d elements, %d refus faute de place, %zu ecritures, %d validations\n", ops_n, e, fs, nw, nsn);
@@ -398,7 +416,7 @@ int main(int c, char **v)
         for (; j < at; j++) { uint32_t x; for (x = 0; x < wl[j].len; x += sec) if (mode == 0 || (mode == 1 ? rnd(2) : rnd(10) < 1)) memcpy(disk + wl[j].off + x, wl[j].d + x, sec); }
         for (s = nsn - 1; s > 0 && sn[s].at > at; s--) {}
         if (getenv("BRUT") && k < 12) { snprintf(p, sizeof(p), "%s.brut%ld", v[1], k); f = fopen(p, "wb"); fwrite(disk, 1, size, f); fclose(f); }
-        e = fs_mount(&vol, &ops, NULL, size);
+        e = mount_();
         if (e || vol.unclean || vol.damaged) { bad++; fprintf(stderr, "coupure %ld a %zu : montage %d, mal ferme %d, abime %d\n", k, at, e, vol.unclean, vol.damaged); if (!e) fs_unmount(&vol); continue; }
         /* Lecture seule d'abord : journal relu en memoire ; puis en ecriture. */
         { int r; for (r = 0; r < 2; r++) {

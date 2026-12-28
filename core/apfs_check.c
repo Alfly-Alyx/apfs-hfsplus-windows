@@ -27,7 +27,7 @@
 #define F_RSRC      0x4000ull
 #define F_LONGSIZE  0x40000ull
 #define I_CUTTING   0x80ull
-#define SOFT_KEY    4ull                /* cle d'un volume chiffre par logiciel ; zero ailleurs */
+#define OBJ_CRYPT   4u                  /* noeud chiffre, dans la table des objets d'un volume */
 
 enum { SAME, MOD, FRESH, DEAD };
 struct rec { uint8_t *k, *v; uint32_t klen, vlen; struct ap_key key; uint64_t xid; uint8_t st, old; };      /* old : version perimee, faute de mieux */
@@ -69,6 +69,8 @@ struct ck {
     struct obj *fso;            /* en-tetes des volumes */
     uint32_t nfso, capfso;
     struct obj *scan; uint32_t nscan, capscan; uint64_t scan_xid;
+    struct xts_key *keys;       /* cles de r->keys, pretes a servir ; rendues par apfs_check */
+    uint8_t *found_key;         /* cles qui ont dechiffre un noeud pendant la recherche */
     struct chunk_mem *mem;
     uint8_t ino[AP_INO_MAX], tmp[AP_INO_MAX];
 };
@@ -160,6 +162,32 @@ static int obj_cmp(const void *a, const void *b)
     return x->xid < y->xid ? -1 : x->xid > y->xid;
 }
 
+static int looks(const struct apfs_ct *c, const uint8_t *d)
+{
+    uint32_t type = le32(d + 24) & ~O_CRYPT, sub = le32(d + 28);
+    if (le64(d + 16) > c->xid || le64(d + 16) == 0 || le64(d + 8) < 1024) return 0;
+    return ((type == T_BTREE || type == T_BTNODE) && sub == T_FSTREE) || (type == T_FS && !sub);
+}
+
+/* Un noeud de catalogue chiffre : son en-tete ne se voit qu'une fois dechiffre. Le premier secteur suffit pour ecarter les autres blocs. */
+static int decrypt(struct ck *k, uint64_t block, uint8_t *d, uint8_t *tmp)
+{
+    uint32_t bs = k->c.block_size, i;
+    uint64_t unit = block * (bs / XTS_SECTOR);
+    for (i = 0; i < k->r->nkeys; i++) {
+        memcpy(tmp, d, XTS_SECTOR);
+        xts_decrypt(&k->keys[i], unit, tmp, XTS_SECTOR);
+        if (!looks(&k->c, tmp) || le32(tmp + 24) == T_FS) continue;
+        memcpy(tmp, d, bs);
+        xts_decrypt(&k->keys[i], unit, tmp, bs);
+        if (ap_checksum(tmp, bs) != le64(tmp)) continue;
+        memcpy(d, tmp, bs);
+        k->found_key[i] = 1;
+        return 1;
+    }
+    return 0;
+}
+
 /* Tous les noeuds de catalogue et en-tetes de volume du disque. seen : 1 pour un en-tete de volume. */
 static int scan_disk(struct ck *k)
 {
@@ -170,23 +198,20 @@ static int scan_disk(struct ck *k)
     int e = HFSP_OK;
     if (k->scan_xid == c->xid) return HFSP_OK;
     say(k, "Table des objets illisible : recherche dans tout le volume...");
-    buf = malloc((size_t)n * c->block_size);
+    buf = malloc((size_t)(n + 1) * c->block_size);
     if (!buf) return HFSP_E_NOMEM;
     k->nscan = 0;
     for (b = 0; b < c->blocks && !e; b += n) {
         uint32_t m = c->blocks - b < n ? (uint32_t)(c->blocks - b) : n;
         e = c->ops->read(c->ctx, b * c->block_size, buf, m * c->block_size);
         for (i = 0; i < m && !e; i++) {
-            const uint8_t *d = buf + (size_t)i * c->block_size;
-            uint32_t type = le32(d + 24), sub = le32(d + 28);
+            uint8_t *d = buf + (size_t)i * c->block_size;
             struct obj *o;
-            if (le64(d + 16) > c->xid || le64(d + 16) == 0 || le64(d + 8) < 1024) continue;
-            if (!((type == T_BTREE || type == T_BTNODE) && sub == T_FSTREE) && !(type == T_FS && !sub)) continue;
-            if (ap_checksum(d, c->block_size) != le64(d)) continue;
+            if ((!looks(c, d) || ap_checksum(d, c->block_size) != le64(d)) && !decrypt(k, b + i, d, buf + (size_t)n * c->block_size)) continue;
             e = ROOM(k->scan, k->nscan, k->capscan);
             if (e) break;
             o = &k->scan[k->nscan++];
-            o->oid = le64(d + 8); o->block = b + i; o->xid = le64(d + 16); o->seen = type == T_FS;
+            o->oid = le64(d + 8); o->block = b + i; o->xid = le64(d + 16); o->seen = le32(d + 24) == T_FS;
         }
     }
     free(buf);
@@ -325,7 +350,7 @@ static int omap_leaf(struct ck *k, struct vol *v, const struct ap_rec *r, const 
     uint32_t *n = v ? &v->no : &k->nfso, *cap = v ? &v->capo : &k->capfso;
     int e;
     (void)xid;
-    if (v && !v->f->ro && ((le32(r->v) & (v->f->snap ? ~1u : ~0u)) || le32(r->v + 4) != k->c.block_size)) { v->oddmap = 1; return HFSP_OK; }
+    if (v && !v->f->ro && ((le32(r->v) & (v->f->snap ? ~1u : ~0u)) != (v->f->key ? OBJ_CRYPT : 0u) || le32(r->v + 4) != k->c.block_size)) { v->oddmap = 1; return HFSP_OK; }
     if (le32(r->v) & 1) {
         if (!v || !v->f->snap) return HFSP_OK;
         o.dead = o.seen = 1;
@@ -393,7 +418,7 @@ static int salvage(struct ck *k, struct vol *v)
         int e = HFSP_OK;
         if (v->f->map ? getbit(k->use, block) || !getbit(k->disk, block) || getbit(k->queue, block) : v->o[i].seen) continue;
         if (!v->f->map && i + 1 < n && v->o[i + 1].oid == oid) continue;
-        if (ap_block(c, block, T_BTREE, &b) || le32(b + 28) != T_FSTREE || (le16(b + 32) & N_ROOT)) continue;
+        if (ap_block_key(c, v->f->key, block, T_BTREE, &b) || le32(b + 28) != T_FSTREE || (le16(b + 32) & N_ROOT)) continue;
         if (ap_node(c, &t, oid, ~0u, 0, &b) || le16(b + 34)) continue;
         if (v->f->map) {
             e = ROOM(v->o, v->no, v->capo);
@@ -701,6 +726,7 @@ static int check_records(struct ck *k, struct vol *v)
             ok = r->key.id < v->limit && (r->vlen < 8 || le64(r->v) < v->limit);
             if (ok) e = check_drec(k, v, i);
             break;
+        case K_CRYPTO: if (!v->f->key) k->strange = 1; break;
         case 13: break;             /* empreintes : laissees telles quelles */
         default: k->strange = 1;    /* les noeuds ont une somme de controle : ce n'est pas une erreur, mais une fonction inconnue */
         }
@@ -1071,16 +1097,17 @@ static int check_extents(struct ck *k, struct vol *v, uint64_t stream, uint64_t 
             bad(k, "Fichier %llu : donnees ecrasees.", (unsigned long long)stream);
             e = replace(k, r, r->v, 24);
             if (e) break;
-            put64(r->v + 8, 0); b = 0;
+            put64(r->v, len | (le64(r->v) & EXT_AHEAD)); put64(r->v + 8, 0); put64(r->v + 16, 0); b = 0;
         }
-        flags = v->f->prealloc && at >= size ? 2ull << 56 : 0;
+        flags = v->f->prealloc && at >= size ? EXT_AHEAD : 0;
+        if (v->f->key) flags |= le64(r->v) & EXT_TWEAK;     /* un trou peut l'avoir ou non */
         if ((le64(r->v) & ~LEN_MASK) != flags) {
             bad(k, "Fichier %llu : reserve mal notee.", (unsigned long long)stream);
             e = replace(k, r, r->v, 24);
             if (e) break;
             put64(r->v, len | flags);
         }
-        if (le64(r->v + 16) & ~SOFT_KEY) {      /* volume en clair : aucune cle a designer */
+        if (!v->f->key && (le64(r->v + 16) & ~CRYPTO_SOFT)) {      /* volume en clair : aucune cle a designer */
             bad(k, "Fichier %llu : cle de chiffrement inconnue.", (unsigned long long)stream);
             e = replace(k, r, r->v, 24);
             if (e) break;
@@ -1146,7 +1173,7 @@ static int check_streams(struct ck *k, struct vol *v)
             for (j = rec_at(v, o->stream, K_EXTENT, 0, NULL); j < v->sorted && v->r[j].key.id == o->stream && v->r[j].key.type == K_EXTENT; j++)
                 if (v->r[j].st != DEAD) total = v->r[j].key.num + (le64(v->r[j].v) & LEN_MASK);
             bad(k, "Fichier %llu : taille perdue, %llu octets repris.", (unsigned long long)o->id, (unsigned long long)total);
-            put64(d, total); put64(d + 8, total);
+            put64(d, total); put64(d + 8, total); put64(d + 16, v->f->key ? CRYPTO_SOFT : 0);
             in = edit(k, r);
             e = set_field(k, &in, X_DSTREAM, 0x20, d, 40);
             if (!e) e = replace(k, r, in.v, in.len);
@@ -1182,10 +1209,10 @@ static int check_streams(struct ck *k, struct vol *v)
             struct rec *r = &v->r[u[m].rec];
             if (u[m].inf == ~0u) {
                 if (files || m > i) { bad(k, "Attribut \"%s\" : donnees partagees avec un autre objet, attribut retire.", r->key.name); drop(r); continue; }
-                if (le64(r->v + 12) == size && le64(r->v + 20) == total && !(le64(r->v + 28) & ~SOFT_KEY)) continue;
+                if (le64(r->v + 12) == size && le64(r->v + 20) == total && (v->f->key || !(le64(r->v + 28) & ~CRYPTO_SOFT))) continue;
                 bad(k, "Attribut \"%s\" : taille incoherente.", r->key.name);
                 e = replace(k, r, r->v, r->vlen);
-                if (!e) { put64(r->v + 12, size); put64(r->v + 20, total); put64(r->v + 28, 0); }
+                if (!e) { put64(r->v + 12, size); put64(r->v + 20, total); if (!v->f->key) put64(r->v + 28, 0); }
             } else {
                 struct inf *o = &v->i[u[m].inf];
                 struct ap_ino in = edit(k, r);
@@ -1193,7 +1220,7 @@ static int check_streams(struct ck *k, struct vol *v)
                 uint64_t fl = le64(in.v + IN_FLAGS), was;
                 int hidden = o->first != ~0u && v->r[o->first].key.id == 3, wrong = 0;
                 if (le64(in.v + at) != size || le64(in.v + at + 8) != total) { wrong = 1; put64(in.v + at, size); put64(in.v + at + 8, total); }
-                if (le64(in.v + at + 16) & ~SOFT_KEY) { wrong = 1; put64(in.v + at + 16, 0); }
+                if (!v->f->key && (le64(in.v + at + 16) & ~CRYPTO_SOFT)) { wrong = 1; put64(in.v + at + 16, 0); }
                 if (files > 1 && !(fl & (I_CLONED | I_EVER_CLONED))) { wrong = 1; fl |= I_CLONED | I_EVER_CLONED; }
                 sp = ap_field(&in, X_SPARSE, &sz);
                 was = sp && sz == 8 ? le64(in.v + sp) : 0;
@@ -1954,7 +1981,7 @@ static int omap_object(struct apfs_ct *c, uint64_t tree, uint32_t flags, uint64_
 }
 
 /* Omap neuve, faite des objets retrouves. */
-static int build_omap(struct apfs_ct *c, const struct obj *o, uint32_t n, uint32_t flags, uint64_t *root, uint64_t *object)
+static int build_omap(struct apfs_ct *c, const struct obj *o, uint32_t n, uint32_t flags, uint32_t kind, uint64_t *root, uint64_t *object)
 {
     struct ap_tree t = { AP_OMAP, NULL, root };
     uint32_t i;
@@ -1963,7 +1990,7 @@ static int build_omap(struct apfs_ct *c, const struct obj *o, uint32_t n, uint32
     for (i = 0; i < n && !e; i++) {
         uint8_t k[16], v[16];
         put64(k, o[i].oid); put64(k + 8, o[i].xid);
-        put32(v, 0); put32(v + 4, c->block_size); put64(v + 8, o[i].block);
+        put32(v, kind); put32(v + 4, c->block_size); put64(v + 8, o[i].block);
         AP_RUN(c, e, ap_put(c, &t, k, 16, v, 16));
     }
     if (!e) AP_RUN(c, e, omap_object(c, *root, flags, object));
@@ -2000,7 +2027,7 @@ static int repair_volume(struct ck *k, struct vol *v)
     if (v->badomap) {
         uint64_t root = 0, object = 0;
         if (f->map) {
-            e = build_omap(c, v->o, v->no, 0, &root, &object);
+            e = build_omap(c, v->o, v->no, 0, f->key ? OBJ_CRYPT : 0, &root, &object);
             if (e) return e;
             f->s.omap = root;
             c->ops->free(c->ctx, f->map); f->map = NULL; f->nmap = 0;
@@ -2071,7 +2098,7 @@ static int repair(struct ck *k, int tight)
     if (e) return e;
     if (k->container) {
         uint64_t root = 0, object = 0;
-        e = build_omap(c, k->fso, k->nfso, 1, &root, &object);
+        e = build_omap(c, k->fso, k->nfso, 1, 0, &root, &object);
         if (e) return e;
         c->omap = root; c->w->nxomap = object;
         if (c->map) { c->ops->free(c->ctx, c->map); c->map = NULL; }
@@ -2120,7 +2147,13 @@ static void use_fixed(struct ck *k)
             for (i = 0; i < n && 176 + 16 * (i + 1) <= c->block_size; i++) use(k, le64(b + 176 + 16 * i), le64(b + 184 + 16 * i));
         } else k->partial = 1;
     }
-    if (le64(sb + 1296)) use(k, le64(sb + 1296), le64(sb + 1304));      /* cles de chiffrement */
+    if (le64(sb + 1296)) {              /* trousseaux : sans eux, le mot de passe n'ouvre plus rien */
+        uint64_t runs[100][2];
+        uint32_t i, n;
+        use(k, le64(sb + 1296), le64(sb + 1304));
+        if (ap_bag_runs(c, runs, 100, &n)) k->partial = 1;
+        for (i = 0; i < n; i++) use(k, runs[i][0], runs[i][1]);
+    }
     if (le64(sb + 1392)) use(k, le64(sb + 1392), le64(sb + 1400));
     if (le64(sb + 1240) || le64(sb + 1256)) k->partial = 1;             /* reduction du conteneur en cours */
 }
@@ -2174,6 +2207,7 @@ static int examine(struct ck *k)
         v->f = &c->fs[i];
         k->ro = !c->w || v->f->ro;
         if (v->f->err || k->ro) { k->partial = 1; k->r->skipped++; }
+        if (v->f->err == HFSP_E_LOCKED) { say(k, "Volume %u : chiffre et verrouille, non controle.", i + 1); continue; }
         if (v->f->err == HFSP_E_UNSUPPORTED) { say(k, "Volume %u : chiffre ou scelle, non controle.", i + 1); continue; }
         if (v->f->err) { bad(k, "Volume %u : illisible.", i + 1); continue; }
         if (k->ro && c->w && v->f->nsnap) say(k, "Volume %u : il a des instantanes et leur description n'est pas sure. Controle sans reparation, pour ne pas les abimer.", i + 1);
@@ -2191,26 +2225,68 @@ static int examine(struct ck *k)
     return c->w ? examine_space(k) : HFSP_OK;
 }
 
+/* Ouvre les volumes dont la cle est donnee. Une cle qui ne dechiffre rien n'est pas la bonne : la reparation viderait le volume. */
+static int use_keys(struct ck *k)
+{
+    struct apfs_ct *c = &k->c;
+    uint32_t i, j;
+    for (i = 0; i < c->nfs; i++) {
+        struct apfs_fs *f = &c->fs[i];
+        const uint8_t *b;
+        uint64_t block;
+        int e;
+        if (f->err != HFSP_E_LOCKED) continue;
+        for (j = 0; j < k->r->nkeys && memcmp(k->r->keys[j].volume, f->uuid, 16); j++) {}
+        if (j == k->r->nkeys) continue;
+        e = apfs_set_key(c, f, k->r->keys[j].key);
+        if (f->err == HFSP_E_LOCKED) return e;
+        e = ap_omap_find(c, f, f->root, &block, NULL);
+        if (!e) e = ap_block_key(c, f->key, block, T_BTREE, &b);
+        if (e == HFSP_E_IO || e == HFSP_E_NOMEM) return e;
+        if (e) {
+            e = scan_disk(k);
+            if (e) return e;
+            if (!k->found_key[j]) { ap_key_drop(c, f); f->err = HFSP_E_LOCKED; }
+        }
+    }
+    return HFSP_OK;
+}
+
+/* Vrai si aucun volume n'est lisible : tous verrouilles ou scelles. */
+static int closed(const struct apfs_ct *c)
+{
+    uint32_t i;
+    for (i = 0; i < c->nfs; i++) if (c->fs[i].err != HFSP_E_UNSUPPORTED && c->fs[i].err != HFSP_E_LOCKED) return 0;
+    return c->nfs != 0;
+}
+
 int apfs_check(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, struct apfs_check *r)
 {
     struct ck *k = malloc(sizeof(*k));
     uint64_t below = ~0ull;
     int pass, try, tight = 0, kind, e;
+    struct xts_key *keys;
+    uint8_t *found_key;
+    uint32_t i;
     r->found = r->left = r->files = r->folders = r->skipped = 0;
     e = recognize(ops, ctx, part_size, &kind);
     if (!e && kind != KIND_APFS) e = HFSP_E_NOTHFS;
     if (e) { free(k); return e; }
-    if (!k) return HFSP_E_NOMEM;
+    keys = malloc((r->nkeys + 1) * sizeof(*keys)); found_key = malloc(r->nkeys + 1);
+    if (!k || !keys || !found_key) { free(k); free(keys); free(found_key); return HFSP_E_NOMEM; }
+    for (i = 0; i < r->nkeys; i++) xts_init(&keys[i], r->keys[i].key);
     for (pass = 0; pass < PASSES; pass++) {
         r->files = r->folders = r->skipped = 0;
         for (try = 0; ; try++) {
             memset(k, 0, sizeof(*k));
-            k->r = r; k->shown = pass ? LINES + 1 : 0;
+            memset(found_key, 0, r->nkeys + 1);
+            k->r = r; k->shown = pass ? LINES + 1 : 0; k->keys = keys; k->found_key = found_key;
             e = apfs_mount_below(&k->c, ops, ctx, part_size, below, rescue);
+            if (!e) e = use_keys(k);
             if (e) break;
             e = apfs_rw_begin(&k->c, r->sector, r->now);
             if (e == HFSP_E_READONLY || e == HFSP_E_UNSUPPORTED) e = HFSP_OK;    /* controle seul */
-            if (!e && r->repair && apfs_hands_off(&k->c)) { r->skipped = k->c.nfs; e = HFSP_E_UNSUPPORTED; }    /* rien n'est encore ecrit */
+            if (!e && r->repair && apfs_hands_off(&k->c)) { r->skipped = k->c.nfs; e = closed(&k->c) ? k->c.fs[0].err : HFSP_E_UNSUPPORTED; }    /* rien n'est encore ecrit */
             if (!e) e = examine(k);
             if (e != HFSP_E_CORRUPT || try == 16) break;
             below = le64(k->c.sb + 16);     /* gestion de l'espace illisible : point precedent */
@@ -2232,12 +2308,10 @@ int apfs_check(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, struct
         below = ~0ull;
         ck_close(k);
     }
-    if (!e && !r->found && k->c.nfs) {          /* tout est chiffre ou scelle : ne pas annoncer un volume sain */
-        uint32_t i = 0;
-        while (i < k->c.nfs && k->c.fs[i].err == HFSP_E_UNSUPPORTED) i++;
-        if (i == k->c.nfs) e = HFSP_E_UNSUPPORTED;
-    }
+    if (!e && !r->found && closed(&k->c)) e = k->c.fs[0].err;       /* ne pas annoncer un volume sain */
     ck_close(k);
     free(k);
+    crypt_wipe(keys, (r->nkeys + 1) * sizeof(*keys));
+    free(keys); free(found_key);
     return e;
 }

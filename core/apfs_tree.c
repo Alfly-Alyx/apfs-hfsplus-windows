@@ -17,6 +17,8 @@ struct path {
 
 static int fixed(const struct ap_tree *t) { return t->kind == AP_OMAP; }
 static int virt(const struct ap_tree *t) { return t->kind == AP_CAT; }
+/* D'un volume chiffre, seul l'arbre des fichiers l'est. */
+static const struct xts_key *key_of(const struct ap_tree *t) { return virt(t) ? t->fs->key : NULL; }
 static struct ap_scratch *scratch(struct apfs_ct *c, const struct ap_tree *t) { return &c->w->s[!fixed(t)]; }
 
 /* Table des cles d'un noeud a taille fixe : toujours reservee en entier. */
@@ -122,9 +124,10 @@ static int cow(struct apfs_ct *c, const struct ap_tree *t, struct path *p)
         if (!q) {
             e = ap_alloc(c, t->fs, 1, 0, 0, &block, &got);
             if (!e) e = ap_page_new(c, block, 0, &q);
-            if (!e) e = ap_block(c, old, T_BTREE, &n);
+            if (!e) e = ap_block_key(c, key_of(t), old, T_BTREE, &n);
             if (e) return e;
             memcpy(q->data, n, c->block_size);
+            q->key = key_of(t);
             put64(q->data + 16, c->xid);
             if (virt(t)) e = ap_omap_set(c, t->fs, p->ref[d], block);
             else {
@@ -161,6 +164,7 @@ static int node_new(struct apfs_ct *c, const struct ap_tree *t, const uint8_t *l
     if (!e) e = ap_page_new(c, block, 0, &q);
     if (e) return e;
     *ref = virt(t) ? c->w->next_oid++ : block;
+    q->key = key_of(t);
     put64(q->data + 8, *ref);
     put64(q->data + 16, c->xid);
     put32(q->data + 24, (le32(like + 24) & 0xffff0000u) | T_BTNODE);
@@ -373,8 +377,9 @@ int ap_root_new(struct apfs_ct *c, const struct ap_tree *t, uint32_t subtype, ui
     if (!e) e = ap_page_new(c, block, 0, &q);
     if (e) return e;
     *root = virt(t) ? c->w->next_oid++ : block;
+    q->key = key_of(t);
     put64(q->data + 8, *root); put64(q->data + 16, c->xid);
-    put32(q->data + 24, T_BTREE | (virt(t) ? 0 : O_PHYSICAL)); put32(q->data + 28, subtype);
+    put32(q->data + 24, T_BTREE | (key_of(t) ? O_CRYPT : 0) | (virt(t) ? 0 : O_PHYSICAL)); put32(q->data + 28, subtype);
     put16(q->data + 32, N_ROOT);
     pack(c, t, q->data, NULL, 0, 0);
     f = q->data + c->block_size - NODE_FOOT;
@@ -422,7 +427,7 @@ int ap_omap_set(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid, uint64_t blo
     int e = ap_omap_find(c, f, oid, &old, &key.num);
     if (e && e != HFSP_E_NOTFOUND) return e;
     put64(k, oid); put64(k + 8, c->xid);
-    put32(v, 0); put32(v + 4, c->block_size); put64(v + 8, block);
+    put32(v, f && f->key ? 4 : 0); put32(v + 4, c->block_size); put64(v + 8, block);     /* 4 : chiffre */
     if (e || (f && key.num <= f->snap)) return ap_put(c, &t, k, 16, v, 16);
     e = find(c, &t, &key, &p);
     if (!e && !p.found) e = HFSP_E_CORRUPT;

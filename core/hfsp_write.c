@@ -2049,6 +2049,8 @@ static __attribute__((noinline)) int load_state(struct hfsp_vol *v)
     int e = hi_read(v, hi_vh_off(v), h, 512);
     if (e) return e;
     hi_attr_close(v);           /* w->attr suit les changements */
+    hfsp_map_free(v, &w->bitmap);           /* d'une ecriture precedente */
+    hfsp_map_free(v, &w->attr.map);
     memset(st, 0, sizeof(*st));
     if (v->plain) {
         st->free_blocks = be16(h + 34); st->next_alloc = be16(h + 16); st->next_cnid = be32(h + 30);

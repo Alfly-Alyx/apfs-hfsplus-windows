@@ -6,10 +6,13 @@
 #include <windows.h>
 #include <winioctl.h>
 #include "verifier.h"
+#include "bitlocker.h"
 #include "textes.h"
 #include "../core/hfsp_check.h"
 #include "../core/apfs_check.h"
 #include "../core/recognize.h"
+#include "../core/cs.h"
+#include "../driver/demandes.h"
 
 #define BUFFER (256u * 1024)
 
@@ -74,7 +77,7 @@ static void Free(void *Context, void *p) { (void)Context; HeapFree(GetProcessHea
 static const struct hfsp_ops Ops = { Read, Alloc, Free, Write, Flush, NULL };
 
 /* Meme decision que le montage, partition comprise (core/recognize.h). */
-static int Recognize(DISK *d)
+static int Recognize(DISK *d, BOOL *Storage)
 {
     PARTITION_INFORMATION_EX p;
     enum part_type Type = PART_UNKNOWN;
@@ -84,7 +87,9 @@ static int Recognize(DISK *d)
         Type = p.PartitionStyle == PARTITION_STYLE_GPT ? part_type_gpt((const uint8_t *)&p.Gpt.PartitionType) :
                p.PartitionStyle == PARTITION_STYLE_MBR ? part_type_mbr(p.Mbr.PartitionType) : PART_UNKNOWN;
     if (Type == PART_FOREIGN || recognize(&Ops, d, d->Size, &Kind)) return 0;
-    return Kind == KIND_APFS ? VERIFY_APFS : Kind == KIND_HFS ? VERIFY_HFS : Kind == KIND_NONE ? 0 : VERIFY_HFSPLUS;
+    *Storage = is_storage(Type, Kind);
+    if (*Storage) return VERIFY_HFSPLUS;
+    return Kind == KIND_APFS ? VERIFY_APFS : Kind == KIND_HFS ? VERIFY_HFS : Kind == KIND_NONE || Kind == KIND_CS ? 0 : VERIFY_HFSPLUS;
 }
 
 static uint32_t Since1904(const FILETIME *f)
@@ -110,6 +115,59 @@ static BOOL Lock(HANDLE h)
     return TRUE;
 }
 
+/* Un volume chiffre et deverrouille : ses cles, pour le lire directement puis le rouvrir ensuite. Elles ne quittent pas la memoire. */
+#define KEYS 100
+typedef struct { HFSP_UNLOCK Head; HFSP_KEY Key[KEYS]; } KEYRING;
+typedef char SameKey[sizeof(HFSP_KEY) == sizeof(struct apfs_check_key) ? 1 : -1];
+
+static BOOL Privilege(void)
+{
+    TOKEN_PRIVILEGES p = { 1, { { { 0, 0 }, SE_PRIVILEGE_ENABLED } } };
+    HANDLE t;
+    BOOL Ok;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &t)) return FALSE;
+    Ok = LookupPrivilegeValueW(NULL, L"SeManageVolumePrivilege", &p.Privileges[0].Luid) &&
+         AdjustTokenPrivileges(t, FALSE, &p, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(t);
+    return Ok;
+}
+
+static DWORD TakeKeys(HANDLE h, KEYRING *Ring)
+{
+    DWORD n = 0;
+    if (!Privilege() || !DeviceIoControl(h, FSCTL_HFSP_KEYS, NULL, 0, Ring->Key, sizeof(Ring->Key), &n, NULL)) return 0;
+    return n / sizeof(HFSP_KEY);
+}
+
+static void GiveBack(const wchar_t *Device, KEYRING *Ring, DWORD Count)
+{
+    HANDLE h = CreateFileW(Device, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD n;
+    if (h == INVALID_HANDLE_VALUE) return;
+    ZeroMemory(&Ring->Head, sizeof(Ring->Head));
+    Ring->Head.Kind = HFSP_RAW_KEYS;
+    Ring->Head.Size = Count * sizeof(HFSP_KEY);
+    (void)DeviceIoControl(h, FSCTL_HFSP_UNLOCK, Ring, sizeof(Ring->Head) + Ring->Head.Size, NULL, 0, &n, NULL);
+    CloseHandle(h);
+}
+
+/* Volume HFS+ sous CoreStorage. Un volume que le driver ne saurait pas ecrire n'est pas repare non plus. */
+static int CheckInside(DISK *d, const KEYRING *Ring, DWORD Keys, struct hfsp_check *r)
+{
+    struct cs_vol *c = Alloc(d, sizeof(*c));
+    DWORD i;
+    int e;
+    if (!c) return HFSP_E_NOMEM;
+    e = cs_open(c, &Ops, d, d->Size);
+    if (!e) {
+        for (i = 0; c->shut == HFSP_E_LOCKED && i < Keys; i++) if (!memcmp(Ring->Key[i].Volume, c->uuid, 16)) (void)cs_set_key(c, Ring->Key[i].Key);
+        e = c->shut ? c->shut : r->repair && !c->writable ? HFSP_E_UNSUPPORTED : hfsp_check(&cs_ops, c, c->size, r);
+        cs_close(c);
+    }
+    Free(d, c);
+    return e;
+}
+
 int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*Say)(void *, const char *), void *Context, VERIFY_RESULT *Result)
 {
     DISK d = { 0 };
@@ -117,7 +175,9 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
     DISK_GEOMETRY Geometry;
     struct hfsp_check r = { 0 };
     FILETIME Now, Local;
-    DWORD n;
+    KEYRING *Ring = NULL;
+    DWORD n, Keys = 0;
+    BOOL Storage = FALSE;
     int Status = VERIFY_FAILED, Kind, e;
     ZeroMemory(Result, sizeof(*Result));
     d.Handle = Open(Device, Fix);
@@ -136,10 +196,21 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
     }
     d.Size = (ULONGLONG)Length.Length.QuadPart;
     d.Sector = Geometry.BytesPerSector;
-    Kind = Recognize(&d);
+    Kind = Recognize(&d, &Storage);
     if (d.Error) goto out;
     if (!(Kind & Kinds)) { Status = VERIFY_FOREIGN; goto out; }
+    if (Fix && UnderBitLocker(d.Handle)) {
+        Say(Context, Translate("Ce volume est protege par BitLocker, qui y reserve des zones que ce format n'evite pas : rien n'y est ecrit."));
+        d.Error = ERROR_NOT_SUPPORTED;
+        goto out;
+    }
     d.Have = 0;
+    if (Kind == VERIFY_APFS || Storage) {
+        Ring = VirtualAlloc(NULL, sizeof(*Ring), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!Ring) { d.Error = GetLastError(); goto out; }
+        (void)VirtualLock(Ring, sizeof(*Ring));             /* hors du fichier d'echange */
+        Keys = TakeKeys(d.Handle, Ring);
+    }
     if (!Lock(d.Handle)) {
         if (Fix && Force && DeviceIoControl(d.Handle, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &n, NULL)) {
             /* Les fichiers ouverts sont perdus, le volume est remonte a l'ouverture suivante. */
@@ -163,6 +234,7 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
     if (Kind == VERIFY_APFS) {
         struct apfs_check a = { 0 };
         a.repair = Fix; a.sector = d.Sector;
+        a.keys = (const struct apfs_check_key *)Ring->Key; a.nkeys = Keys;
         a.now = (int64_t)((((ULONGLONG)Now.dwHighDateTime << 32 | Now.dwLowDateTime) - 116444736000000000ull) * 100);
         a.say = Say; a.say_ctx = Context; a.text = Translate;
         e = apfs_check(&Ops, &d, d.Size, &a);
@@ -171,17 +243,19 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
         r.repair = Fix; r.sector = d.Sector;
         r.now_gmt = Since1904(&Now); r.now_local = Since1904(&Local);
         r.say = Say; r.say_ctx = Context; r.text = Translate;
-        e = hfsp_check(&Ops, &d, d.Size, &r);
+        e = Storage ? CheckInside(&d, Ring, Keys, &r) : hfsp_check(&Ops, &d, d.Size, &r);
         Result->Found = r.found; Result->Left = r.left; Result->Files = r.files; Result->Folders = r.folders;
     }
     Status = !e ? VERIFY_DONE : e == HFSP_E_NOTHFS ? VERIFY_FOREIGN : e == HFSP_E_NOSPACE ? VERIFY_NOSPACE : VERIFY_FAILED;
     if (Status == VERIFY_FAILED && !d.Error)
-        d.Error = e == HFSP_E_NOMEM ? ERROR_NOT_ENOUGH_MEMORY : e == HFSP_E_UNSUPPORTED ? ERROR_NOT_SUPPORTED : ERROR_DISK_CORRUPT;
+        d.Error = e == HFSP_E_NOMEM ? ERROR_NOT_ENOUGH_MEMORY : e == HFSP_E_UNSUPPORTED ? ERROR_NOT_SUPPORTED : e == HFSP_E_LOCKED ? ERROR_FILE_ENCRYPTED : ERROR_DISK_CORRUPT;
 unlock:
     (void)DeviceIoControl(d.Handle, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &n, NULL);
 out:
     Result->Error = d.Error;
     if (d.Buffer) VirtualFree(d.Buffer, 0, MEM_RELEASE);
     if (d.Handle != INVALID_HANDLE_VALUE) CloseHandle(d.Handle);
+    if (Fix && Keys) GiveBack(Device, Ring, Keys);
+    if (Ring) { SecureZeroMemory(Ring, sizeof(*Ring)); VirtualFree(Ring, 0, MEM_RELEASE); }
     return Status;
 }

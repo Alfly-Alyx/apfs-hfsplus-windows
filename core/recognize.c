@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <string.h>
 #include "recognize.h"
+#include "cs.h"
 
 static uint32_t le16(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8; }
 static uint32_t le32(const uint8_t *p) { return le16(p) | le16(p + 2) << 16; }
@@ -64,14 +65,14 @@ static int foreign_end(const struct hfsp_ops *ops, void *ctx, uint64_t size, uin
     return e;
 }
 
-static int foreign(const struct hfsp_ops *ops, void *ctx, uint64_t size, int apfs, uint8_t *b, int *yes)
+static int foreign(const struct hfsp_ops *ops, void *ctx, uint64_t size, int kind, uint8_t *b, int *yes)
 {
     uint32_t i, n = 0, have = 0;
     int e = read_at(ops, ctx, size, 0, b, BUF);
     *yes = 1;
     if (e) return e;
     if (boot_sector(b)) return HFSP_OK;
-    if (apfs) {
+    if (kind == KIND_APFS || kind == KIND_CS) {
         for (i = 0; i < sizeof(over_apfs) / sizeof(*over_apfs); i++) if (!memcmp(b + over_apfs[i].at, over_apfs[i].mark, over_apfs[i].len)) return HFSP_OK;
         if (le16(b + 1080) == 0xef53 && le32(b + 1048) <= 6 && le32(b + 1100) <= 1) return HFSP_OK;     /* ext2, 3, 4 : taille de bloc, version */
         if (le16(b + 1030) == 0x3434 && le32(b + 1024) == 2) return HFSP_OK;                            /* NILFS2 */
@@ -106,8 +107,10 @@ int recognize(const struct hfsp_ops *ops, void *ctx, uint64_t size, int *kind)
     if (!memcmp(h, "H+\0\4", 4) || !memcmp(h, "HX\0\5", 4)) *kind = KIND_HFSP;
     else if (!memcmp(b + 32, "NXSB", 4) && !(!memcmp(h, "BD", 2) && hfs_head_ok(h, size))) *kind = KIND_APFS;
     else if (!memcmp(h, "BD", 2) && memcmp(h + 124, "HX", 2)) *kind = memcmp(h + 124, "H+", 2) ? KIND_HFS : KIND_WRAPPED;
+    /* CoreStorage remplit aussi son bloc 0 : un en-tete HFS+ a sa place habituelle est plus recent. */
+    if (!*kind && cs_head_ok(b)) *kind = KIND_CS;
     if (!*kind) goto out;
-    e = foreign(ops, ctx, size, *kind == KIND_APFS, b, &other);
+    e = foreign(ops, ctx, size, *kind, b, &other);
     if (e || other) *kind = KIND_NONE;
 out:
     ops->free(ctx, b);
@@ -134,11 +137,11 @@ static const uint8_t ours[][16] = {
     { 0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac },              /* APFS */
     { 0x00, 0x53, 0x46, 0x48, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac },              /* HFS, HFS+ */
 };
+static const uint8_t storage[16] = { 0x72, 0x6f, 0x74, 0x53, 0x67, 0x61, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac };   /* CoreStorage */
 static const uint8_t basic[16] = { 0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7 };
 static const uint8_t never[][16] = {
     { 0x44, 0x49, 0x41, 0x52, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac },              /* RAID d'Apple */
     { 0x44, 0x49, 0x41, 0x52, 0x4f, 0x5f, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac },        /* le meme, hors ligne */
-    { 0x72, 0x6f, 0x74, 0x53, 0x67, 0x61, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac },        /* Core Storage */
     { 0x0f, 0x88, 0x9d, 0xa1, 0xfc, 0x05, 0x3b, 0x4d, 0xa0, 0x06, 0x74, 0x3f, 0x0f, 0x84, 0x91, 0x1e },     /* RAID de Linux */
     { 0x79, 0xd3, 0xd6, 0xe6, 0x07, 0xf5, 0xc2, 0x44, 0xa2, 0x3c, 0x23, 0x8f, 0x2a, 0x3d, 0xf9, 0x28 },     /* LVM */
     { 0xcb, 0x7c, 0x7d, 0xca, 0xed, 0x63, 0x53, 0x4c, 0x86, 0x1c, 0x17, 0x42, 0x53, 0x60, 0x59, 0xcc },     /* LUKS */
@@ -153,6 +156,7 @@ enum part_type part_type_gpt(const uint8_t guid[16])
 {
     uint32_t i;
     for (i = 0; i < sizeof(ours) / 16; i++) if (!memcmp(guid, ours[i], 16)) return PART_OURS;
+    if (!memcmp(guid, storage, 16)) return PART_CS;
     for (i = 0; i < sizeof(never) / 16; i++) if (!memcmp(guid, never[i], 16)) return PART_FOREIGN;
     return memcmp(guid, basic, 16) ? PART_OTHER : PART_UNKNOWN;
 }
@@ -166,3 +170,6 @@ enum part_type part_type_mbr(uint8_t type)
     }
     return PART_OTHER;
 }
+
+/* Le type de la partition suffit : son en-tete peut etre abime, et sa copie bonne. Sous un autre type, ce serait un reste. */
+int is_storage(enum part_type type, int kind) { return type == PART_CS || (kind == KIND_CS && type != PART_OTHER); }

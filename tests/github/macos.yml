@@ -1,0 +1,30 @@
+# Images d'essai creees par un vrai macOS, sur une machine jetable de GitHub (standard, donc gratuite pour un depot public).
+name: Essai macOS
+on:
+  push:
+    branches: [essais]
+permissions:
+  contents: read
+concurrency:
+  group: essai-mac
+  cancel-in-progress: true
+jobs:
+  images:
+    # Les machines manquent parfois : la premiere libre suffit.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Relecture par macOS
+        if: hashFiles('relire.sh') != ''
+        run: sudo -H sh relire.sh "$PWD/kit" 2>&1
+      - name: Images
+        if: hashFiles('images.sh') != ''
+        run: |
+          sudo -H sh images.sh "$PWD/retour" 2>&1
+          sudo chmod -R a+r retour; tar -czf retour.tgz retour; ls -l retour.tgz
+          echo '<<<RETOUR'; base64 < retour.tgz | fold -w 4000; echo 'RETOUR>>>'

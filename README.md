@@ -9,17 +9,29 @@ Structure based on Ext4Fsd; Unicode tables adapted from Linux (`fs/hfsplus`).
 - `core/`: reading, writing and journal, without system calls (also compiled on Linux for the tests).
 - `driver/`: the driver. `HKLM\SYSTEM\CurrentControlSet\Services\apfshfsd\Parameters`, `ReadOnly` = 1 (DWORD): nothing is written.
 - `format/`: `apfshfs-format.dll`, library for VolFormat; `format/volformat/` comes from VolFormat (MIT); `format/apfs/` comes from apfsprogs (mkapfs, GPL-2.0).
-- `outils/`: `apfshfs-disk.exe` (maintenance) and the chkdsk DLLs; `setup/`: installer.
+- `format/commande.c`: `uapfscrypt.dll`, for the `format` command of Windows (encrypted APFS volumes).
+- `outils/`: `apfshfs-disk.exe` (maintenance), the chkdsk DLLs and `apfshfs-menu.dll` (right-click); `setup/`: installer.
 - `tests/`: disk images, simulated failures, and a complete test on Windows (`tests/github`, `tests/vm`).
 
 Build: `./build.sh` (clang, mingw-w64); `ESSAI=1` adds traces and test settings, do not distribute that build.
 Test on Windows: `tests/github/lancer.sh KIT_DIRECTORY` pushes only a kit to the `essais` branch, which starts one GitHub
-`windows-2022` machine (about 2 minutes; twice that is counted).
+`windows-2022` machine (free for a public repository; a few minutes).
 
 ## Format
 Formatting goes through [VolFormat](https://github.com/Alfly-Alyx/VolFormat). `apfshfs-format.dll` adds APFS, APFS case-sensitive,
 HFS+, HFS+ journaled, HFSX, HFSX journaled and HFS to it.
 To add a format: one function that creates it, one that reads it back, and one line in `Formats[]`.
+
+## Encrypted volumes
+- **Unlock, lock**: right-click the drive, "Unlock..." or "Lock". The password is typed in the window of Windows; it is never stored, nor written to a log. It is enough: no administrator rights needed. The volume then stays open to all accounts of the PC, until it is locked, ejected, or Windows shuts down.
+- **Locked**, a volume shows its name and size; opening it gives error 6002 and nothing is written to it. **Unlocked**, it can be read, written, repaired and optimized like any other.
+- **Create** an encrypted APFS volume: `format X: /fs:APFSCRYPT /q /v:Name` as administrator. The password is asked twice; if lost, it cannot be recovered. An existing volume cannot be encrypted here.
+- **APFS**: password only. A volume whose key is tied to the chip of a Mac cannot be unlocked.
+- **HFS+ in CoreStorage** (external disk encrypted by an older macOS): can be unlocked, read, written and repaired; cannot be created here. The CoreStorage structures are never changed. An encrypted startup disk, a Fusion drive, a group of several disks or a conversion in progress stays closed (error 50) and nothing is written to it. Above 1 TiB, or if the map of the volume cannot be confirmed, the volume is read-only.
+- **VeraCrypt**: an APFS, HFS+ or HFS volume in a container or partition already opened by VeraCrypt works as on an ordinary disk, even when unplugged. VeraCrypt does not pass TRIM on for a container in a file.
+- **BitLocker** reserves areas in each volume that our formats do not avoid yet. Formatting a volume protected by BitLocker from VolFormat is therefore refused; the `format` command of Windows removes BitLocker by itself first. If it already holds an APFS, HFS+ or HFS volume, that volume is read-only, and repair, defragmentation and TRIM are refused.
+
+Programs: the `FSCTL_HFSP_*` requests are described in `driver/demandes.h`.
 
 ## Maintenance: apfshfs-disk.exe
 `apfshfs-disk X:` chooses by itself: TRIM on an SSD, defragmentation on a hard disk. `/A` analyses, `/D` defragments, `/L` trims,
@@ -43,7 +55,7 @@ When a volume is damaged, Windows can offer "Scan and fix", then "Repair this dr
 of the volume, then loads "U" + the name of the filesystem + ".dll" from System32: that is why the installer puts the three DLLs there.
 The driver also writes event 55 to the system log, once for each mount. Even a volume that is too damaged to be read is announced this way: its folders give an error, and the repair stays possible.
 
-Nothing is announced, and the repair refuses to write, when the volume uses a feature this driver does not know (encryption, sealed volume, Fusion, external journal, unknown option), or when an old APFS, HFS+ or HFS header is left under something else: Linux RAID or LVM, LUKS, BitLocker, NTFS, FAT, exFAT, ReFS, ext, XFS, Btrfs, F2FS, ZFS, bcache, swap... Such a leftover is not mounted either. Only known signatures and partition types can be recognized this way: before repairing a disk that Windows calls damaged, make sure that it is still an APFS or HFS+ disk.
+Nothing is announced, and the repair refuses to write, when the volume uses a feature this driver does not know (other kinds of encryption, sealed volume, Fusion, external journal, unknown option), or when an old APFS, HFS+ or HFS header is left under something else: Linux RAID or LVM, LUKS, BitLocker, NTFS, FAT, exFAT, ReFS, ext, XFS, Btrfs, F2FS, ZFS, bcache, swap... Such a leftover is not mounted either. Only known signatures and partition types can be recognized this way: before repairing a disk that Windows calls damaged, make sure that it is still an APFS or HFS+ disk.
 VolFormat will use the event to show the question when Windows does not; not in a release yet.
 
 The installer also registers `apfshfs-disk.exe` for the optional common `defrag.com` of VolFormat (draft, not published yet).
@@ -63,8 +75,8 @@ removal, plug the disk back in here first.
 APFS has no journal: each commit writes a new checkpoint, and the previous one stays valid until then.
 
 ## Limits
-- Tested only on Windows Server 2022 and on disk images: not on Windows 10 or 11, a real disk, or with a Mac.
-- APFS not supported: encrypted (FileVault) and sealed (macOS system) volumes, Fusion drives. They are left untouched: nothing is written
+- Tested only on Windows Server 2022 and on disk images: not on Windows 10 or 11, or a real disk. macOS 15 and 26 read the images written here without errors.
+- APFS not supported: sealed (macOS system) volumes, Fusion drives. They are left untouched: nothing is written
   to them. A container with several volumes appears as one letter, with one folder per volume.
 - APFS volume with snapshots: it can be written and repaired, and what the snapshots keep is never changed. If the description of
   the snapshots itself is damaged, the volume is only checked, not repaired.

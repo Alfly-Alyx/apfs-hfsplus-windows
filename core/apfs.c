@@ -186,7 +186,9 @@ void ap_cache_drop(struct apfs_ct *c, uint64_t block)
 }
 
 /* Rend un bloc de metadonnees verifie ; valable jusqu'au prochain appel. */
-int ap_block(struct apfs_ct *c, uint64_t block, uint32_t type, const uint8_t **out)
+int ap_block(struct apfs_ct *c, uint64_t block, uint32_t type, const uint8_t **out) { return ap_block_key(c, NULL, block, type, out); }
+
+int ap_block_key(struct apfs_ct *c, const struct xts_key *key, uint64_t block, uint32_t type, const uint8_t **out)
 {
     struct apfs_slot *s = NULL;
     uint32_t i, t;
@@ -211,6 +213,7 @@ int ap_block(struct apfs_ct *c, uint64_t block, uint32_t type, const uint8_t **o
     if (!s->data && !(s->data = c->ops->alloc(c->ctx, c->block_size))) return HFSP_E_NOMEM;
     e = c->ops->read(c->ctx, block * c->block_size, s->data, c->block_size);
     if (e) return e;
+    if (key) xts_decrypt(key, block * (c->block_size / XTS_SECTOR), s->data, c->block_size);
     if (!checksum_ok(s->data, c->block_size)) return HFSP_E_CORRUPT;
     s->block = block;
 found:
@@ -232,7 +235,7 @@ int ap_node(struct apfs_ct *c, const struct ap_tree *t, uint64_t ref, uint32_t l
     uint32_t flags, cnt, toc, tl;
     int e;
     if (t->kind == AP_CAT && (e = ap_omap_find(c, t->fs, ref, &block, NULL)) != 0) return e == HFSP_E_NOTFOUND ? HFSP_E_CORRUPT : e;
-    e = ap_block(c, block, T_BTREE, &n);
+    e = ap_block_key(c, t->kind == AP_CAT ? t->fs->key : NULL, block, T_BTREE, &n);
     if (e) return e;
     flags = le16(n + 32); cnt = le32(n + 36);
     toc = le16(n + 40); tl = le16(n + 42);
@@ -352,7 +355,8 @@ int ap_omap_find(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid, uint64_t *b
         if (!level) {
             uint32_t flags = le32(r.v);
             if (le64(r.k) != oid || (flags & 1)) return HFSP_E_NOTFOUND;    /* 1 : supprime */
-            if (flags & 12) return HFSP_E_UNSUPPORTED;                      /* 4 : chiffre ; 8 : sans en-tete, volume scelle */
+            if (flags & 8) return HFSP_E_UNSUPPORTED;                       /* sans en-tete, volume scelle */
+            if (!(flags & 4) != !(f && f->key)) return HFSP_E_UNSUPPORTED;  /* 4 : chiffre */
             if (le32(r.v + 4) != c->block_size) return HFSP_E_CORRUPT;
             *block = le64(r.v + 8);
             if (xid) *xid = le64(r.k + 8);
@@ -713,10 +717,11 @@ int apfs_lookup(struct apfs_ct *c, struct apfs_fs *f, uint64_t parent, const uin
 
 /* ---- plages ----------------------------------------------------------- */
 
-static int map_add(struct apfs_ct *c, struct apfs_map *m, uint64_t off, uint64_t disk, uint64_t len)
+static int map_add(struct apfs_ct *c, struct apfs_map *m, uint64_t off, uint64_t disk, uint64_t len, uint64_t tweak)
 {
     struct apfs_run *r = m->nruns ? &m->runs[m->nruns - 1] : NULL;
-    if (r && (disk == APFS_HOLE ? r->disk == APFS_HOLE : r->disk != APFS_HOLE && r->disk + r->len == disk)) {
+    if (r && (disk == APFS_HOLE ? r->disk == APFS_HOLE : r->disk != APFS_HOLE && r->disk + r->len == disk &&
+                                                         r->tweak + r->len / c->block_size == tweak)) {
         r->len += len;
         return HFSP_OK;
     }
@@ -729,7 +734,7 @@ static int map_add(struct apfs_ct *c, struct apfs_map *m, uint64_t off, uint64_t
         m->runs = r; m->cap = cap;
     }
     r = &m->runs[m->nruns++];
-    r->off = off; r->disk = disk; r->len = len;
+    r->off = off; r->disk = disk; r->len = len; r->tweak = tweak;
     return HFSP_OK;
 }
 
@@ -747,6 +752,7 @@ int apfs_map_file(struct apfs_ct *c, struct apfs_fs *f, const struct apfs_info *
     uint64_t at = 0, end = i->alloc > i->size ? i->alloc : i->size;     /* blocs reserves compris */
     int e;
     memset(m, 0, sizeof(*m));
+    m->block_size = c->block_size; m->key = f->key;
     if (f->err) return f->err;
     e = ap_seek(c, &t, &want, &p);
     for (; !e && at < end; e = ap_next(c, &t, &p)) {
@@ -760,18 +766,18 @@ int apfs_map_file(struct apfs_ct *c, struct apfs_fs *f, const struct apfs_info *
         block = le64(r.v + 8);
         if (!len || len % c->block_size || k.num % c->block_size || k.num < at || k.num >> 56 ||
             (block && (block >= c->blocks || len / c->block_size > c->blocks - block))) { e = HFSP_E_CORRUPT; break; }
-        if (k.num > at) e = map_add(c, m, at, APFS_HOLE, k.num - at);
-        if (!e) e = map_add(c, m, k.num, block ? block * c->block_size : APFS_HOLE, len);
+        if (k.num > at) e = map_add(c, m, at, APFS_HOLE, k.num - at, 0);
+        if (!e) e = map_add(c, m, k.num, block ? block * c->block_size : APFS_HOLE, len, f->key && block ? le64(r.v + 16) : block);
         at = k.num + len;
         if (e) break;
     }
     if (e == HFSP_E_END) e = HFSP_OK;
-    if (!e && at < end) e = map_add(c, m, at, APFS_HOLE, end - at);
+    if (!e && at < end) e = map_add(c, m, at, APFS_HOLE, end - at, 0);
     if (e) apfs_map_free(c, m);
     return e;
 }
 
-int apfs_map_offset(const struct apfs_map *m, uint64_t off, uint64_t *disk, uint64_t *run)
+int apfs_map_offset(const struct apfs_map *m, uint64_t off, uint64_t *disk, uint64_t *run, uint64_t *tweak)
 {
     uint32_t lo = 0, hi = m->nruns;
     while (lo < hi) {
@@ -782,6 +788,7 @@ int apfs_map_offset(const struct apfs_map *m, uint64_t off, uint64_t *disk, uint
         else {
             *disk = r->disk == APFS_HOLE ? APFS_HOLE : r->disk + (off - r->off);
             *run = r->len - (off - r->off);
+            *tweak = r->tweak + (off - r->off) / m->block_size;
             return HFSP_OK;
         }
     }
@@ -801,7 +808,7 @@ static int omap_open(struct apfs_ct *c, uint64_t block, uint64_t *root)
     return HFSP_OK;
 }
 
-static int fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid)
+int ap_fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid)
 {
     const uint8_t *b;
     uint64_t block, incompat, omap;
@@ -814,7 +821,7 @@ static int fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid)
     incompat = le64(b + 56);
     omap = le64(b + 128);
     f->root = le64(b + 136);
-    f->oid = oid; f->ro = 0;
+    f->oid = oid; f->ro = f->err = 0;
     f->s.sblock = block; f->s.omap_obj = omap;
     f->s.ext = le64(b + 144); f->snaps = le64(b + 152); f->nsnap = le64(b + 216);
     f->s.used = le64(b + 88); f->s.next_id = le64(b + 176);
@@ -828,11 +835,16 @@ static int fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid)
     f->strange = le64(b + 48) || le64(b + 976) || le64(b + 1024);
     for (n = 0; n < 256 && b[704 + n]; n++) {}
     if (ap_to_utf16(b + 704, n, APFS_LABEL_MAX, f->label, &f->label_len)) f->label_len = 0;
-    /* Chiffre, scelle, ou restauration en cours : contenu non lisible par ce moteur.
+    /* Scelle, chiffrement ou restauration en cours : contenu non lisible par ce moteur.
      * Connus et sans effet sur la lecture : casse, normalisation, instantanes sans donnees,
-     * drapeau de preallocation. */
-    if (!(le64(b + 264) & 1) || (incompat & ~0x8bull) || le64(b + 160) || le64(b + 968)) return HFSP_E_UNSUPPORTED;
+     * drapeau de preallocation, chiffrement commence puis fini apres coup (4). */
+    if ((incompat & ~0x8full) || le64(b + 160) || le64(b + 968)) return HFSP_E_UNSUPPORTED;
     if (le32(b + 116) & 0xc0000000u) return HFSP_E_UNSUPPORTED;     /* arbre non virtuel */
+    if (!(le64(b + 264) & 1)) {
+        /* Une seule cle pour tout le volume, donnee par un mot de passe. Sinon, une cle par fichier, gardee par une puce du Mac. */
+        if (!(le64(b + 264) & 8)) return HFSP_E_UNSUPPORTED;
+        if (!f->key) return HFSP_E_LOCKED;
+    }
     e = omap_open(c, omap, &f->s.omap);
     if (c->rescue) return e == HFSP_E_CORRUPT ? c->rescue(c, f, omap) : e;
     if (!e) e = apfs_get(c, f, APFS_ROOT_ID, &root);
@@ -890,7 +902,7 @@ static int open_checkpoint(struct apfs_ct *c, const uint8_t *sb)
     for (i = 0; i < max; i++) {
         struct apfs_fs *f = &c->fs[c->nfs];
         if (!le64(sb + 184 + 8 * i)) continue;
-        f->err = fs_open(c, f, le64(sb + 184 + 8 * i));
+        f->err = ap_fs_open(c, f, le64(sb + 184 + 8 * i));
         if (f->err == HFSP_E_NOMEM || f->err == HFSP_E_IO) return f->err;
         c->nfs++;
     }
@@ -980,7 +992,7 @@ int apfs_hands_off(const struct apfs_ct *c)
 {
     uint32_t i;
     if (c->strange) return 1;
-    for (i = 0; i < c->nfs; i++) if (c->fs[i].err != HFSP_E_UNSUPPORTED && !c->fs[i].strange) return 0;
+    for (i = 0; i < c->nfs; i++) if (c->fs[i].err != HFSP_E_UNSUPPORTED && c->fs[i].err != HFSP_E_LOCKED && !c->fs[i].strange) return 0;
     return 1;
 }
 
@@ -1016,7 +1028,7 @@ void apfs_unmount(struct apfs_ct *c)
     ap_close(c);
     for (i = 0; i < APFS_CACHE_NODES; i++)
         if (c->cache[i].data) { c->ops->free(c->ctx, c->cache[i].data); c->cache[i].data = NULL; c->cache[i].block = 0; }
-    for (i = 0; c->fs && i < c->nfs; i++) if (c->fs[i].map) c->ops->free(c->ctx, c->fs[i].map);
+    for (i = 0; c->fs && i < c->nfs; i++) { ap_key_drop(c, &c->fs[i]); if (c->fs[i].map) c->ops->free(c->ctx, c->fs[i].map); }
     if (c->map) { c->ops->free(c->ctx, c->map); c->map = NULL; }
     if (c->fs) { c->ops->free(c->ctx, c->fs); c->fs = NULL; }
     if (c->sb) { c->ops->free(c->ctx, c->sb); c->sb = NULL; }

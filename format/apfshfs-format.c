@@ -1,19 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Bibliotheque pour VolFormat (github.com/Alfly-Alyx/VolFormat) : cree des volumes
  * APFS, HFS+ et HFS. L'interface de VolFormat n'a pas d'options : chaque variante
- * est un nom de la liste, le meme que dans enregistrer.cmd. */
+ * est un nom de la liste, le meme que dans enregistrer.cmd.
+ * Sert aussi a la commande format de Windows, pour un volume APFS a mot de passe (commande.c). */
 #include <windows.h>
+#include <winternl.h>
 #include <ntsecapi.h>
 #include <stdlib.h>
 #include <string.h>
 #include "volformat/volume.h"
 #include "apfs/apfs_format.h"
+#include "formater.h"
+#include "../outils/bitlocker.h"
+#ifdef MOT_DE_PASSE
+#include "../core/apfs_newkey.h"
+#endif
 
 #define CHUNK   (1024 * 1024)
 #define JOURNAL 1
 #define CASE    2
 
-typedef struct { const VOLFMT_REQUEST *Request; VOLUME Volume; DWORD Error; BOOL Written; } JOB;
+typedef struct {
+    const VOLFMT_REQUEST *Request; VOLUME Volume; DWORD Error; BOOL Written;
+    const FORMAT_PASSWORD *Password;
+    BOOL Hold; BYTE First[4096];        /* bloc 0 garde ici jusqu'a la fin : rien n'est reconnaissable avant */
+} JOB;
 
 static int Fail(JOB *Job, DWORD rc) { Job->Error = rc; return HFSP_E_IO; }
 
@@ -22,6 +33,7 @@ static int JobWrite(void *Context, uint64_t Offset, const void *Data, uint32_t L
     JOB *Job = Context;
     DWORD rc;
     if (Offset + Length > Job->Volume.Size) return Fail(Job, ERROR_INVALID_PARAMETER);
+    if (Job->Hold && !Offset && Length <= sizeof(Job->First)) { memcpy(Job->First, Data, Length); return 0; }
     /* La duree depend surtout de l'effacement complet, deja compte jusqu'a 98. */
     if (!Job->Request->Progress(Job->Request->Context, Job->Request->Flags & VOLFMT_QUICK ? 50 : 99))
         return Fail(Job, ERROR_CANCELLED);
@@ -39,6 +51,7 @@ static int JobRead(void *Context, uint64_t Offset, void *Data, uint32_t Length)
 {
     JOB *Job = Context;
     PUCHAR p = Data;
+    if (Job->Hold && Offset + Length <= sizeof(Job->First)) { memcpy(Data, Job->First + Offset, Length); return 0; }
     while (Length) {
         uint64_t Start = Offset & ~(uint64_t)(Job->Volume.SectorSize - 1);
         DWORD Head = (DWORD)(Offset - Start), n = CHUNK - Head, All, Bytes;
@@ -57,7 +70,7 @@ static int JobRead(void *Context, uint64_t Offset, void *Data, uint32_t Length)
 static void *JobAlloc(void *Context, size_t n) { (void)Context; return malloc(n); }
 static void JobFree(void *Context, void *p) { (void)Context; free(p); }
 static const struct hfsfmt_ops WriteOps = { JobWrite, JobFlush, JobAlloc, JobFree };
-static const struct hfsp_ops ReadOps = { JobRead, JobAlloc, JobFree };
+static const struct hfsp_ops ReadOps = { JobRead, JobAlloc, JobFree, NULL, NULL, NULL };
 
 static ULONGLONG Now(BOOL Local)
 {
@@ -121,6 +134,45 @@ static int MakeApfs(JOB *Job, int Options)
     RtlGenRandom(o.uuid, sizeof(o.uuid));
     return apfs_format(&WriteOps, Job, &o);
 }
+#ifdef MOT_DE_PASSE
+static const struct hfsp_ops FullOps = { JobRead, JobAlloc, JobFree, JobWrite, JobFlush, NULL };
+
+/* Chiffre le volume vide qui vient d'etre cree, puis verifie que le mot de passe l'ouvre. */
+static int MakeCrypt(JOB *Job, int Options)
+{
+    struct apfs_ct *c = malloc(sizeof(*c));
+    struct apfs_seed Seed;
+    int e;
+    if (!c) return HFSP_E_NOMEM;
+    Job->Hold = TRUE;
+    e = MakeApfs(Job, Options);
+    if (!e) e = apfs_mount(c, &FullOps, Job, Job->Volume.Size);
+    if (!e) {
+        if (!RtlGenRandom(&Seed, sizeof(Seed))) e = Fail(Job, ERROR_GEN_FAILURE);
+        if (!e) e = apfs_rw_begin(c, Job->Volume.SectorSize, (int64_t)(Now(FALSE) - 116444736000000000ull) * 100);
+        if (!e) e = apfs_encrypt_new(c, &c->fs[0], Job->Password->Text, Job->Password->Length, &Seed);
+        if (!e) e = apfs_rw_end(c);
+        SecureZeroMemory(&Seed, sizeof(Seed));
+        apfs_unmount(c);
+    }
+    if (!e) {
+        e = apfs_mount(c, &FullOps, Job, Job->Volume.Size);
+        if (!e) {
+            e = c->fs[0].err != HFSP_E_LOCKED ? HFSP_E_CORRUPT : apfs_unlock(c, &c->fs[0], Job->Password->Text, Job->Password->Length);
+            apfs_unmount(c);
+        }
+    }
+    free(c);
+    Job->Hold = FALSE;
+    if (!e) e = JobWrite(Job, 0, Job->First, sizeof(Job->First));
+    return e ? e : JobFlush(Job);
+}
+static int CheckCrypt(JOB *Job)
+{
+    BYTE a[4096];
+    return JobRead(Job, 0, a, sizeof(a)) ? HFSP_E_IO : memcmp(a, Job->First, sizeof(a)) ? HFSP_E_CORRUPT : 0;
+}
+#endif
 static int CheckApfs(JOB *Job)
 {
     static BYTE a[4096], b[4096]; uint64_t Base;
@@ -141,6 +193,9 @@ static const struct {
     { L"HFS+ journaled",       JOURNAL,        255, 512,  65536, 4 << 20,    MakeHfsPlus, CheckHfsPlus },
     { L"HFSX",                 CASE,           255, 512,  65536, 4 << 20,    MakeHfsPlus, CheckHfsPlus },
     { L"HFSX journaled",       CASE | JOURNAL, 255, 512,  65536, 4 << 20,    MakeHfsPlus, CheckHfsPlus },
+#ifdef MOT_DE_PASSE
+    { FORMAT_ENCRYPTED,        0,              255, 4096, 4096,  1 << 20,    MakeCrypt,   CheckCrypt },
+#endif
     { L"HFS",                  0,              27,  512,  1 << 20, 800 << 10, MakeHfs,    CheckHfs },
 };
 
@@ -162,7 +217,7 @@ static DWORD Precheck(const VOLFMT_REQUEST *Request, int *Index)
         return ERROR_INVALID_NAME;
     if (Length && Formats[i].Make == MakeHfsPlus &&
         hfsp_name_to_disk((const uint16_t *)Request->Label, (uint32_t)Length, Disk, &n)) return ERROR_LABEL_TOO_LONG;
-    if (Length && Formats[i].Make == MakeApfs &&
+    if (Length && Formats[i].LabelMax == 255 && Formats[i].Make != MakeHfsPlus &&
         WideCharToMultiByte(CP_UTF8, 0, Request->Label, -1, NULL, 0, NULL, NULL) > 256) return ERROR_LABEL_TOO_LONG;
     return ERROR_SUCCESS;
 }
@@ -183,14 +238,32 @@ static DWORD Erase(JOB *Job)
     return rc;
 }
 
-DWORD WINAPI FormatVolume(const VOLFMT_REQUEST *Request)
+static BOOL IsBitLocker(PCWSTR Name)
+{
+    UNICODE_STRING Path; OBJECT_ATTRIBUTES Oa; IO_STATUS_BLOCK Iosb; HANDLE h; BOOL Found;
+    RtlInitUnicodeString(&Path, Name);
+    InitializeObjectAttributes(&Oa, &Path, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NtOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &Oa, &Iosb, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT) < 0) return FALSE;
+    Found = UnderBitLocker(h);
+    CloseHandle(h);
+    return Found;
+}
+
+DWORD WINAPI FormatVolume(const VOLFMT_REQUEST *Request) { return FormatRun(Request, NULL); }
+
+DWORD FormatRun(const VOLFMT_REQUEST *Request, const FORMAT_PASSWORD *Password)
 {
     static JOB Job;                     /* VolFormat ne lance qu'un formatage a la fois */
     int i, e;
     DWORD rc = Precheck(Request, &i);
     if (rc) return rc;
+#ifdef MOT_DE_PASSE
+    if (Formats[i].Make == MakeCrypt && (!Password || !Password->Length)) return ERROR_INVALID_PASSWORD;
+#endif
+    if (IsBitLocker(Request->Volume)) return FORMAT_E_BITLOCKER;
     memset(&Job, 0, sizeof(Job));
     Job.Request = Request;
+    Job.Password = Password;
     rc = VolumeAcquire(Request, &Job.Volume);
     if (rc) return rc;
 

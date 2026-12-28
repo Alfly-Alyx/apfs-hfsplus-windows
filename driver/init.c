@@ -27,6 +27,8 @@ NTSTATUS HfspStatus(int e)
     case HFSP_E_NOTEMPTY:    return STATUS_DIRECTORY_NOT_EMPTY;
     case HFSP_E_READONLY:    return STATUS_MEDIA_WRITE_PROTECTED;
     case HFSP_E_END:         return STATUS_NO_MORE_FILES;
+    case HFSP_E_LOCKED:      return STATUS_FILE_ENCRYPTED;
+    case HFSP_E_PASSWORD:    return STATUS_WRONG_PASSWORD;
     default:                 return STATUS_IO_DEVICE_ERROR;
     }
 }
@@ -47,7 +49,10 @@ static NTSTATUS HfspDeviceControl(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp
 static NTSTATUS HfspFlush(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp, HFSP_CTX *Ctx)
 {
     PHFSP_FCB Fcb = Sp->FileObject ? Sp->FileObject->FsContext : NULL;
-    if (!Fcb || Vcb->Gone) return STATUS_SUCCESS;
+    if (!Fcb) return STATUS_SUCCESS;
+    /* Rien ne partira plus : le dire au programme qui a ecrit. */
+    if (Fcb->Kind == FcbFile && Sp->FileObject->WriteAccess && (Vcb->Gone || Vcb->Dead)) return STATUS_VOLUME_DISMOUNTED;
+    if (Vcb->Gone) return STATUS_SUCCESS;
     if (Vcb->LockFile != Sp->FileObject) {
         NTSTATUS Status;
         int e;

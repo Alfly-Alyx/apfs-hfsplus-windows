@@ -586,6 +586,7 @@ static int commit_volume(struct apfs_ct *c, struct apfs_fs *f)
     put64(b + 184, f->s.files); put64(b + 192, f->s.dirs); put64(b + 200, f->s.links); put64(b + 208, f->s.others);
     put64(b + 224, f->s.alloced); put64(b + 232, f->s.freed);
     put64(b + 256, (uint64_t)w->now);
+    if (f->key) put64(b + 264, (le64(b + 264) & ~1ull) | 8);       /* deja ainsi, sauf quand le formatage vient de chiffrer le volume */
     if (memcmp(b + 320, name, sizeof(name))) {
         memmove(b + 320 + 48, b + 320, 7 * 48);
         memset(b + 320, 0, 48);
@@ -622,8 +623,12 @@ static int write_pages(struct apfs_ct *c)
             a[j] = p;
         }
     for (i = 0; i < n && !e; i += j) {
-        for (j = 0; j < max && i + j < n && a[i + j]->block == a[i]->block + j; j++)
-            memcpy(buf + (size_t)j * c->block_size, a[i + j]->data, c->block_size);
+        for (j = 0; j < max && i + j < n && a[i + j]->block == a[i]->block + j; j++) {
+            uint8_t *d = buf + (size_t)j * c->block_size;
+            p = a[i + j];
+            memcpy(d, p->data, c->block_size);
+            if (p->key) xts_encrypt(p->key, p->block * (c->block_size / XTS_SECTOR), d, c->block_size);
+        }
         e = c->ops->write(c->ctx, a[i]->block * c->block_size, buf, j * c->block_size);
     }
     put(c, buf); put(c, a);
@@ -1091,7 +1096,7 @@ static int volume_check(struct apfs_ct *c, struct apfs_fs *f)
     if (e) return e;
     f->quota = le64(b + 80); f->held = le64(b + 72);
     f->prealloc = (le64(b + 56) & 0x80) != 0;
-    if (f->strange || (le64(b + 56) & ~0x8bull)) return HFSP_E_READONLY;
+    if (f->strange || (le64(b + 56) & ~0x8full)) return HFSP_E_READONLY;
     if ((le32(b + 116) & 0xffff) != T_BTREE || (le32(b + 120) & 0xffffffffu) != (O_PHYSICAL | T_BTREE)) return HFSP_E_READONLY;
     ext = f->s.ext; snaps = f->nsnap; bare = (le64(b + 56) & 2) != 0;
     e = ap_block(c, f->s.omap_obj, T_OMAP, &b);

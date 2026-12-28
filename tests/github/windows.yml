@@ -10,10 +10,15 @@ concurrency:
   cancel-in-progress: true
 jobs:
   windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        essai: [essai.ps1]          # lancer.sh met ici la liste de SCRIPT : une machine par essai
     runs-on: windows-2022
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Essai
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File kit\essai.ps1 -Kit "$PWD\kit"
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "kit\${{ matrix.essai }}" -Kit "$PWD\kit"; exit $LASTEXITCODE

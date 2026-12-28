@@ -2,7 +2,7 @@
 /*
  * etat IMAGE : ce que le driver dirait a Windows de ce volume (FSCTL_IS_VOLUME_DIRTY), sans rien ecrire dans l'image.
  * montage : code de fs_mount ; ouverture : damaged et unclean au montage ; usage : structures invalides vues en listant tout.
- * etat IMAGE TYPE : 0 a 3, type de la partition (enum part_type).
+ * etat IMAGE TYPE : 0 a 4, type de la partition (enum part_type).
  * Code de retour : 0 sain, 1 a reparer, 2 illisible mais a reparer (broken), 3 pas a nous ou non pris en charge, 4 montage refuse car abime,
  * 5 monte, jamais annonce abime quoi qu'il arrive (hands_off).
  */

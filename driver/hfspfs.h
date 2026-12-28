@@ -12,6 +12,7 @@
 #include <ntifs.h>
 #include <ntdddisk.h>
 #include <ntddstor.h>
+#include <ntddvol.h>
 #include "demandes.h"
 #include "../core/fs.h"
 
@@ -19,6 +20,7 @@
 #define MdlMappingNoExecute 0x40000000
 #endif
 #define HFSP_TAG     'pSFH'
+#define HFSP_SPARE   0x10000u
 #define VCB_MAGIC    0x42435648u
 #define FCB_TYPE     ((CSHORT)0x4846)
 
@@ -43,6 +45,8 @@ typedef struct _HFSP_VCB {
     LONG Logged;                    /* evenement 55 ecrit */
     ULONG FlushPass;
     LONGLONG LastSync;
+    BOOLEAN BitLocker;              /* rien a ecrire, rien a annoncer : voir is_bitlocker */
+    BOOLEAN Closing;                /* derniere vidange faite ou en cours : plus d'ecriture directe dans le cache ; Vcb.Lock exclusif */
     BOOLEAN WriteProtected;
     BOOLEAN Trim;                   /* le disque connait TRIM, et Windows l'autorise */
     BOOLEAN Seeks;                  /* disque a plateaux : la defragmentation sert */
@@ -53,6 +57,8 @@ typedef struct _HFSP_VCB {
     BOOLEAN Checking;               /* montage ou verification : ignorer DO_VERIFY_VOLUME */
     ULONG Sector;
     ULONGLONG Size;
+    PUCHAR Spare;                   /* volume chiffre : de quoi chiffrer HFSP_SPARE octets quand la memoire manque */
+    KEVENT SpareFree;
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY NotifyList;
 } HFSP_VCB, *PHFSP_VCB;
@@ -126,7 +132,7 @@ extern HFSP_GLOBAL Global;
 /* IoStatus.Information d'une ouverture refusee par STATUS_FILE_CORRUPT_ERROR : le contenu de ce fichier est en cause, pas le volume. */
 #define HFSP_CONTENT ((ULONG_PTR)0x48465350)
 /* Le volume demande une reparation. */
-#define HfspNeedsRepair(Vcb) (!(Vcb)->V.hands_off && ((Vcb)->Damaged || (Vcb)->V.damaged || (Vcb)->V.unclean))
+#define HfspNeedsRepair(Vcb) (!(Vcb)->V.hands_off && !(Vcb)->BitLocker && ((Vcb)->Damaged || (Vcb)->V.damaged || (Vcb)->V.unclean))
 typedef struct { NTSTATUS Result; } HFSP_CTX;
 
 PVOID HfspAlloc(SIZE_T n);
@@ -138,6 +144,11 @@ extern const struct hfsp_ops HfspOps;
 NTSTATUS HfspDiskMdl(PDEVICE_OBJECT Target, ULONGLONG Off, PMDL Source, ULONG MdlOff, ULONG Len, BOOLEAN Override, BOOLEAN Write);
 NTSTATUS HfspDiskRead(PDEVICE_OBJECT Target, ULONG Sector, ULONGLONG Off, PVOID Buf, ULONG Len, BOOLEAN Override);
 NTSTATUS HfspDiskWrite(PDEVICE_OBJECT Target, ULONGLONG Off, const VOID *Buf, ULONG Len, BOOLEAN Override);
+/* Morceau d'un fichier de volume chiffre. Unit : voir fs_map_key. Dans le tampon de l'IRP, lu puis dechiffre sur place. */
+NTSTATUS HfspDiskOpen(PHFSP_VCB Vcb, const struct xts_key *Key, uint64_t Unit, ULONGLONG Disk, PIRP Irp, PUCHAR Va, ULONG MdlOff,
+                      ULONG Len, ULONG Room);
+/* Ecrit Len octets de Va, chiffres dans une copie : le tampon de l'appelant n'est jamais touche. */
+NTSTATUS HfspDiskSeal(PHFSP_VCB Vcb, const struct xts_key *Key, uint64_t Unit, ULONGLONG Disk, const UCHAR *Va, ULONG Len);
 NTSTATUS HfspIoctl(PDEVICE_OBJECT Target, ULONG Code, PVOID In, ULONG InLen, PVOID Out, ULONG OutLen);
 VOID HfspProbeDisk(PHFSP_VCB Vcb);
 NTSTATUS HfspForward(PDEVICE_OBJECT Target, PIRP Irp);
@@ -148,6 +159,7 @@ VOID HfspLogDamage(PHFSP_VCB Vcb);
 
 /* mount.c */
 NTSTATUS HfspFsControl(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp);
+BOOLEAN HfspUnderBitLocker(PDEVICE_OBJECT Target);
 VOID HfspPurge(PHFSP_VCB Vcb);
 VOID HfspKill(PHFSP_VCB Vcb, BOOLEAN Swap);
 VOID HfspScan(VOID);
@@ -184,6 +196,8 @@ NTSTATUS HfspFlushFile(PHFSP_FCB Fcb);
 NTSTATUS HfspFlushVolume(PHFSP_VCB Vcb, BOOLEAN Held);
 VOID HfspBeginWrites(PHFSP_VCB Vcb);
 VOID HfspEndWrites(PHFSP_VCB Vcb);
+VOID HfspFastIo(PHFSP_FCB Fcb);
+VOID HfspSetClosing(PHFSP_VCB Vcb, BOOLEAN Closing);
 VOID HfspShutdown(VOID);
 NTSTATUS HfspStartSync(VOID);
 VOID HfspMetaEnter(PHFSP_VCB Vcb);      /* verrou du moteur, heure a jour */

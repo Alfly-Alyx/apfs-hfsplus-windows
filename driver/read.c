@@ -25,6 +25,8 @@ static NTSTATUS ReadDirect(PHFSP_FCB Fcb, PIRP Irp, ULONGLONG Off, ULONG Len, UL
     }
     while (Done < Len) {
         uint64_t Disk = Off + Done, Run = Vcb->Size - Disk;
+        const struct xts_key *Key;
+        uint64_t Unit;
         ULONG n, Whole;
         if (Vcb->Gone || (Vcb->Dead && !Locked)) return STATUS_VOLUME_DISMOUNTED;
         if (Fcb->Kind == FcbFile) {
@@ -43,7 +45,10 @@ static NTSTATUS ReadDirect(PHFSP_FCB Fcb, PIRP Irp, ULONGLONG Off, ULONG Len, UL
         n = (ULONG)min(min(Run, (uint64_t)MAX_IO), (uint64_t)(Len - Done));
         if (!n) return STATUS_FILE_CORRUPT_ERROR;
         Whole = (n + Mask) & ~Mask;
-        if (!(Disk & Mask) && Whole <= Run && Whole <= Room - Done)
+        Key = Fcb->Kind == FcbFile ? fs_map_key(&Vcb->V, &Fcb->Map, Off + Done, &Unit) : NULL;
+        if (Key)
+            Status = HfspDiskOpen(Vcb, Key, Unit, Disk, Irp, Va + Done, Done, n, (ULONG)min(Run, (uint64_t)(Room - Done)));
+        else if (!(Disk & Mask) && Whole <= Run && Whole <= Room - Done)
             Status = HfspDiskMdl(Vcb->Target, Disk, Irp->MdlAddress, Done, Whole, Locked, FALSE);
         else
             Status = HfspDiskRead(Vcb->Target, Vcb->Sector, Disk, Va + Done, n, Locked);
@@ -190,9 +195,7 @@ NTSTATUS HfspLock(PIRP Irp, PIO_STACK_LOCATION Sp, HFSP_CTX *Ctx)
     if (!Fcb || Fcb->Kind != FcbFile) return STATUS_INVALID_PARAMETER;
     ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
     Ctx->Result = FsRtlProcessFileLock(&Fcb->Locks, Irp, NULL);     /* termine ou garde l'IRP */
-    if (!Fcb->Info.compressed)
-        Fcb->Header.IsFastIoPossible =
-            FsRtlAreThereCurrentFileLocks(&Fcb->Locks) ? FastIoIsQuestionable : FastIoIsPossible;
+    HfspFastIo(Fcb);
     ExReleaseResourceLite(&Fcb->Main);
     return HFSP_OWNED;
 }

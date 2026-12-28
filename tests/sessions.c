@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * sessions IMAGE : ferme puis rouvre l'ecriture sans remonter, comme un verrouillage suivi d'un deverrouillage du volume.
+ * sessions IMAGE (MDP=motdepasse pour un volume chiffre) : ferme puis rouvre l'ecriture sans remonter, comme un verrouillage suivi d'un deverrouillage du volume.
  * Chaque tour cree des fichiers, en supprime, et doit retrouver tous ceux du tour precedent.
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../core/fs.h"
 
 static FILE *img;
@@ -33,6 +34,7 @@ int main(int c, char **a)
     setvbuf(img, NULL, _IONBF, 0);
     fseeko(img, 0, SEEK_END);
     OK(fs_mount(&v, &ops, NULL, (uint64_t)ftello(img)));
+    if (getenv("MDP")) OK(fs_unlock(&v, 1, (const uint8_t *)getenv("MDP"), (uint32_t)strlen(getenv("MDP"))));
     for (turn = 0; turn < 60; turn++) {
         for (k = 0; turn && k < 30; k++) OK(fs_lookup(&v, &v.root, name(turn - 1, k), 4, &i, real, &len));   /* volume verrouille */
         OK(fs_rw_begin(&v, 512, 133500000000000000ull, 0));

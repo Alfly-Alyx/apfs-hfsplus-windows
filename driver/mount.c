@@ -18,6 +18,7 @@ static VOID FreeVcbParts(PHFSP_VCB Vcb)
     fs_unmount(&Vcb->V);
     if (Vcb->NotifySync) FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
     if (Vcb->SwapVpb) ExFreePool(Vcb->SwapVpb);
+    if (Vcb->Spare) HfspFree(Vcb->Spare);
     ExDeleteResourceLite(&Vcb->Meta);
     ExDeleteResourceLite(&Vcb->Lock);
 }
@@ -60,6 +61,7 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
     ExInitializeResourceLite(&Vcb->Meta);
     InitializeListHead(&Vcb->Fcbs);
     InitializeListHead(&Vcb->NotifyList);
+    KeInitializeEvent(&Vcb->SpareFree, SynchronizationEvent, TRUE);
 
     __try {
         FsRtlNotifyInitializeSync(&Vcb->NotifySync);
@@ -79,6 +81,7 @@ static NTSTATUS HfspMount(PIRP Irp, PIO_STACK_LOCATION Sp)
         e = fs_mount_part(&Vcb->V, &HfspOps, Vcb, Vcb->Size, PartType(Target));
         if (!e) {
             Vcb->WriteProtected = !NT_SUCCESS(HfspIoctl(Target, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0));
+            if (HfspUnderBitLocker(Target)) Vcb->BitLocker = Vcb->WriteProtected = TRUE;
             HfspProbeDisk(Vcb);
             HfspBeginWrites(Vcb);
         }
@@ -253,10 +256,15 @@ static NTSTATUS HfspVerify(PIO_STACK_LOCATION Sp)
             e = HFSP_E_IO;
             if (NT_SUCCESS(HfspIoctl(Vcb->Target, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &Len, sizeof(Len))) &&
                 (ULONGLONG)Len.Length.QuadPart == Vcb->Size)
-                e = fs_mount(New, &HfspOps, Vcb, Vcb->Size);
+                e = fs_mount_part(New, &HfspOps, Vcb, Vcb->Size, PartType(Vcb->Target));
+            if (!e && Vcb->V.cs && !Vcb->V.shut && fs_locked(New, 1)) {      /* deverrouille : comparer son contenu */
+                UCHAR Key[32];
+                if (!fs_get_key(&Vcb->V, 1, Key)) (VOID)fs_set_key(New, 1, Key);
+                crypt_wipe(Key, sizeof(Key));
+            }
             /* Meme volume et inchange : sinon le cache serait faux. */
             if (!e && RtlEqualMemory(New->uuid, Vcb->V.uuid, 8) && New->type == Vcb->V.type &&
-                New->create == Vcb->V.create && New->stamp == Vcb->V.stamp)
+                (New->type == FS_APFS || New->create == Vcb->V.create) && New->stamp == Vcb->V.stamp)
                 Status = STATUS_SUCCESS;
             if (!e) fs_unmount(New);
             HfspFree(New);
@@ -298,6 +306,161 @@ static NTSTATUS TrimAll(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     return Status;
 }
 
+#define PASSWORD_MAX 1024u
+
+/* Une cle par volume que ces donnees ouvrent. Le calcul est long : sans aucun verrou qui arrete les autres volumes. */
+static NTSTATUS FindKeys(PHFSP_VCB Vcb, const HFSP_UNLOCK *u, const UCHAR *Data, UCHAR (*Keys)[33], ULONG Count)
+{
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    ULONG i, k;
+    for (i = 0; i < Count; i++) {
+        int e = HFSP_E_INVAL;
+        if (u->Volume && u->Volume != i + 1) continue;
+        ExAcquireResourceSharedLite(&Vcb->Lock, TRUE);
+        ExAcquireResourceExclusiveLite(&Vcb->Meta, TRUE);
+        if (!Vcb->Dead && fs_locked(&Vcb->V, i + 1)) {
+            if (u->Kind == HFSP_PASSWORD) e = fs_find_key(&Vcb->V, i + 1, Data, u->Size, Keys[i]);
+            else for (k = 0; k < u->Size / sizeof(HFSP_KEY); k++) {
+                const HFSP_KEY *Key = (const HFSP_KEY *)Data + k;
+                if (RtlEqualMemory(Key->Volume, fs_uuid(&Vcb->V, i + 1), 16)) { RtlCopyMemory(Keys[i], Key->Key, 32); e = HFSP_OK; break; }
+            }
+        }
+        ExReleaseResourceLite(&Vcb->Meta);
+        ExReleaseResourceLite(&Vcb->Lock);
+        if (!e) { Keys[i][32] = 1; Status = STATUS_SUCCESS; }
+        else if (!NT_SUCCESS(Status) && e != HFSP_E_INVAL && Status != STATUS_WRONG_PASSWORD) Status = HfspStatus(e);
+    }
+    return Status;
+}
+
+/* Le volume garde sa lettre, son nom et ce qui y est ouvert : seule sa racine se remplit. */
+static NTSTATUS OpenLocked(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
+{
+    ULONG In = Sp->Parameters.FileSystemControl.InputBufferLength, Count, i;
+    PUCHAR Data = Irp->AssociatedIrp.SystemBuffer;
+    HFSP_UNLOCK u;
+    UCHAR (*Keys)[33] = NULL, (*Spare)[HFSP_SPARE] = NULL;
+    PLIST_ENTRY l;
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    LUID Manage = RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE);
+
+    if (!Data || In < sizeof(u)) return STATUS_INVALID_PARAMETER;
+    RtlCopyMemory(&u, Data, sizeof(u));
+    ExAcquireResourceSharedLite(&Vcb->Lock, TRUE);
+    Count = fs_volumes(&Vcb->V);
+    ExReleaseResourceLite(&Vcb->Lock);
+    if (u.Size > In - sizeof(u) || u.Zero || !Count || u.Volume > Count) goto out;
+    if (u.Kind == HFSP_RAW_KEYS ? u.Size % sizeof(HFSP_KEY) != 0 : u.Kind != HFSP_PASSWORD || u.Size > PASSWORD_MAX) goto out;
+    if (u.Kind == HFSP_RAW_KEYS && !SeSinglePrivilegeCheck(Manage, Irp->RequestorMode)) { Status = STATUS_PRIVILEGE_NOT_HELD; goto out; }
+    Keys = HfspAlloc(Count * sizeof(*Keys));
+    Spare = HfspAlloc(sizeof(*Spare));
+    if (!Keys || !Spare) { Status = STATUS_INSUFFICIENT_RESOURCES; goto out; }
+    RtlZeroMemory(Keys, Count * sizeof(*Keys));
+    Status = FindKeys(Vcb, &u, Data + sizeof(u), Keys, Count);
+    if (!NT_SUCCESS(Status)) goto out;
+
+    LockIdle(Vcb);
+    ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
+    if (Vcb->Dead) Status = STATUS_VOLUME_DISMOUNTED;
+    else if (Vcb->LockFile && Vcb->LockFile != Sp->FileObject) Status = STATUS_ACCESS_DENIED;
+    else {
+        HfspEndWrites(Vcb);             /* un autre volume du conteneur peut etre en service */
+        if (!Vcb->Spare) { Vcb->Spare = (PUCHAR)Spare; Spare = NULL; }
+        ExAcquireResourceExclusiveLite(&Vcb->Meta, TRUE);
+        for (i = 0; i < Count; i++) {
+            int e;
+            if (!Keys[i][32] || !fs_locked(&Vcb->V, i + 1)) continue;
+            e = fs_set_key(&Vcb->V, i + 1, Keys[i]);
+            if (e) Status = HfspStatus(e);
+        }
+        ExReleaseResourceLite(&Vcb->Meta);
+        if (!Vcb->LockFile) HfspBeginWrites(Vcb);
+        for (l = Vcb->Fcbs.Flink; l != &Vcb->Fcbs; l = l->Flink) {      /* dates de la racine deja ouverte */
+            PHFSP_FCB Fcb = CONTAINING_RECORD(l, HFSP_FCB, Link);
+            if (Fcb->Kind == FcbDir && Fcb->Info.root) Fcb->Info = Vcb->V.root;
+        }
+    }
+    ExReleaseResourceLite(&Vcb->Lock);
+    ExReleaseResourceLite(&Global.Lock);
+out:
+    crypt_wipe(Data, In);
+    if (Keys) { crypt_wipe(Keys, Count * sizeof(*Keys)); HfspFree(Keys); }
+    if (Spare) HfspFree(Spare);
+    return Status;
+}
+
+static NTSTATUS GiveKeys(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
+{
+    HFSP_KEY *Out = Irp->AssociatedIrp.SystemBuffer;
+    ULONG Room = Sp->Parameters.FileSystemControl.OutputBufferLength / sizeof(*Out), i, n = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
+    LUID Manage = RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE);
+    if (!SeSinglePrivilegeCheck(Manage, Irp->RequestorMode)) return STATUS_PRIVILEGE_NOT_HELD;
+    ExAcquireResourceSharedLite(&Vcb->Lock, TRUE);
+    if (((PHFSP_FCB)Sp->FileObject->FsContext)->Kind != FcbVolume) Status = STATUS_INVALID_PARAMETER;
+    else if (Vcb->Dead) Status = STATUS_VOLUME_DISMOUNTED;
+    for (i = 0; NT_SUCCESS(Status) && i < fs_volumes(&Vcb->V); i++) {
+        UCHAR Key[32];
+        if (fs_get_key(&Vcb->V, i + 1, Key)) continue;
+        if (n < Room) {
+            RtlCopyMemory(Out[n].Volume, fs_uuid(&Vcb->V, i + 1), 16);
+            RtlCopyMemory(Out[n++].Key, Key, 32);
+        } else Status = STATUS_BUFFER_TOO_SMALL;
+        crypt_wipe(Key, sizeof(Key));
+    }
+    ExReleaseResourceLite(&Vcb->Lock);
+    if (NT_SUCCESS(Status)) Irp->IoStatus.Information = n * sizeof(*Out);
+    else if (n) crypt_wipe(Out, n * sizeof(*Out));
+    return Status;
+}
+
+/* Vcb.Lock tenu. */
+static HFSP_STATE State(PHFSP_VCB Vcb)
+{
+    HFSP_STATE s = { 0, 0 };
+    UCHAR Key[32];
+    ULONG i, n = Vcb->Dead ? 0 : fs_volumes(&Vcb->V);
+    for (i = 1; i <= n; i++) {
+        if (fs_locked(&Vcb->V, i)) s.Locked += !Vcb->V.cs || Vcb->V.shut == HFSP_E_LOCKED;     /* autrement, aucun mot de passe ne l'ouvre */
+        else if (!fs_get_key(&Vcb->V, i, Key)) s.Unlocked++;
+    }
+    crypt_wipe(Key, sizeof(Key));
+    return s;
+}
+
+static NTSTATUS GiveState(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
+{
+    if (Sp->Parameters.FileSystemControl.OutputBufferLength < sizeof(HFSP_STATE)) return STATUS_BUFFER_TOO_SMALL;
+    ExAcquireResourceSharedLite(&Vcb->Lock, TRUE);
+    *(HFSP_STATE *)Irp->AssociatedIrp.SystemBuffer = State(Vcb);
+    ExReleaseResourceLite(&Vcb->Lock);
+    Irp->IoStatus.Information = sizeof(HFSP_STATE);
+    return STATUS_SUCCESS;
+}
+
+/* Le demandeur est le seul a avoir quelque chose d'ouvert : comme un verrouillage suivi d'un demontage. */
+static NTSTATUS CloseAgain(PHFSP_VCB Vcb, PIO_STACK_LOCATION Sp)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    FsRtlNotifyVolumeEvent(Sp->FileObject, FSRTL_VOLUME_LOCK);      /* l'Explorateur ferme ses dossiers ; hors de tout verrou */
+    LockIdle(Vcb);
+    ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
+    if (Vcb->Dead) Status = STATUS_VOLUME_DISMOUNTED;
+    else if (!State(Vcb).Unlocked) Status = STATUS_INVALID_PARAMETER;
+    else {
+        HfspSetClosing(Vcb, TRUE);
+        Status = HfspFlushVolume(Vcb, TRUE);
+        HfspPurge(Vcb);
+        if (Vcb->LockFile || Vcb->Handles > 1 || Vcb->Refs > 1) Status = STATUS_ACCESS_DENIED;
+        if (NT_SUCCESS(Status)) { HfspEndWrites(Vcb); HfspKill(Vcb, TRUE); }
+        else if (!Vcb->LockFile) HfspSetClosing(Vcb, FALSE);
+    }
+    ExReleaseResourceLite(&Vcb->Lock);
+    ExReleaseResourceLite(&Global.Lock);
+    FsRtlNotifyVolumeEvent(Sp->FileObject, NT_SUCCESS(Status) ? FSRTL_VOLUME_DISMOUNT : FSRTL_VOLUME_LOCK_FAILED);
+    return Status;
+}
+
 static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
 {
     PHFSP_VCB Vcb = Dev->DeviceExtension;
@@ -314,6 +477,10 @@ static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
         return HfspReparse(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_TRIM) return TrimAll(Vcb, Irp, Sp);
     if (Code == FSCTL_HFSP_GATHER) return HfspGather(Vcb, Irp, Sp);
+    if (Code == FSCTL_HFSP_UNLOCK) return OpenLocked(Vcb, Irp, Sp);
+    if (Code == FSCTL_HFSP_KEYS) return GiveKeys(Vcb, Irp, Sp);
+    if (Code == FSCTL_HFSP_STATE) return GiveState(Vcb, Irp, Sp);
+    if (Code == FSCTL_HFSP_LOCK) return CloseAgain(Vcb, Sp);
     if (Code == FSCTL_HFSP_DISK) {
         if (Sp->Parameters.FileSystemControl.OutputBufferLength < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
         *(PULONG)Irp->AssociatedIrp.SystemBuffer = (Vcb->Trim ? HFSP_SSD : 0) | (Vcb->Seeks ? HFSP_HDD : 0);
@@ -351,9 +518,11 @@ static NTSTATUS HfspUserFs(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp)
     } else if (Vcb->Dead) {
         Status = STATUS_VOLUME_DISMOUNTED;
     } else if (Code == FSCTL_LOCK_VOLUME) {
+        HfspSetClosing(Vcb, TRUE);
         (VOID)HfspFlushVolume(Vcb, TRUE);
         HfspPurge(Vcb);
         if (Vcb->LockFile || Vcb->Handles > 1 || Vcb->Refs > 1) Status = STATUS_ACCESS_DENIED;
+        if (!NT_SUCCESS(Status) && !Vcb->LockFile) HfspSetClosing(Vcb, FALSE);
 #ifdef HFSP_ESSAI
         if (!NT_SUCCESS(Status)) {      /* essai : qui empeche le verrou */
             PLIST_ENTRY l;
@@ -415,11 +584,13 @@ NTSTATUS HfspPnp(PDEVICE_OBJECT Dev, PIRP Irp, PIO_STACK_LOCATION Sp, HFSP_CTX *
     switch (Sp->MinorFunction) {
     case IRP_MN_QUERY_REMOVE_DEVICE:
         ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
+        HfspSetClosing(Vcb, TRUE);
         (VOID)HfspFlushVolume(Vcb, TRUE);
         HfspPurge(Vcb);
         /* Un volume verrouille par le demandeur de l'ejection garde un seul objet ouvert. */
         if (Vcb->Refs > (Vcb->LockFile ? 1 : 0)) {
             Status = STATUS_ACCESS_DENIED;
+            if (!Vcb->LockFile) HfspSetClosing(Vcb, FALSE);
             ExReleaseResourceLite(&Vcb->Lock);
         } else {
             HfspEndWrites(Vcb);

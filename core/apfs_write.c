@@ -269,7 +269,9 @@ static int phys_refs(struct apfs_ct *c, struct apfs_fs *f, uint64_t start, uint6
 
 /* ---- plages d'un flux ----------------------------------------------------- */
 
-struct ext { uint64_t off, len, phys, crypto; };    /* octets, octets, bloc (0 : trou) */
+/* octets, octets, bloc (0 : trou). crypto : volume chiffre, position avec laquelle le premier bloc est chiffre ; les suivants se suivent. */
+struct ext { uint64_t off, len, phys, crypto; };
+static uint64_t crypto_at(const struct apfs_fs *f, const struct ext *x, uint64_t blocks) { return f->key && x->phys ? x->crypto + blocks : x->crypto; }
 
 static int ext_read(struct apfs_ct *c, const struct ap_rec *r, const struct ap_key *k, struct ext *x)
 {
@@ -304,7 +306,7 @@ static int ext_put(struct apfs_ct *c, struct apfs_fs *f, uint64_t stream, uint64
 {
     struct ap_tree t = ap_cat(f);
     uint8_t k[16], v[24];
-    put64(v, x->len | (f->prealloc && x->off >= size ? 2ull << 56 : 0));
+    put64(v, x->len | (f->prealloc && x->off >= size ? EXT_AHEAD : 0) | (f->key && x->phys ? EXT_TWEAK : 0));
     put64(v + 8, x->phys); put64(v + 16, x->crypto);
     return ap_put(c, &t, k, key16(k, stream, K_EXTENT, x->off), v, 24);
 }
@@ -322,7 +324,8 @@ static int ext_join(struct apfs_ct *c, struct apfs_fs *f, uint64_t stream, uint6
     struct ext p;
     int e = x->off ? ext_le(c, f, stream, x->off - 1, &p) : HFSP_E_NOTFOUND;
     if (e && e != HFSP_E_NOTFOUND) return e;
-    if (e || !p.phys || !x->phys || p.off + p.len != x->off || p.phys + p.len / c->block_size != x->phys || p.crypto != x->crypto)
+    if (e || !p.phys || !x->phys || p.off + p.len != x->off || p.phys + p.len / c->block_size != x->phys ||
+        crypto_at(f, &p, p.len / c->block_size) != x->crypto)
         return ext_put(c, f, stream, size, x);
     p.len += x->len;
     return ext_put(c, f, stream, size, &p);
@@ -429,6 +432,7 @@ static int file_store(struct apfs_ct *c, struct apfs_fs *f, struct file *x)
     int e;
     memset(d, 0, sizeof(d));
     if (at && sz == 40) memcpy(d, x->n.v + at, 40);
+    else if (f->key) put64(d + 16, CRYPTO_SOFT);
     put64(d, x->size); put64(d + 8, x->alloc);
     e = field_set(c, &x->n, X_DSTREAM, 0x20, d, 40);
     put64(h, x->holes);
@@ -517,6 +521,7 @@ static int do_reserve(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_
         e = ap_alloc(c, f, (want - x.alloc) / c->block_size, 1, goal, &a.phys, &got);
         if (e == HFSP_E_NOSPACE && i) break;
         a.len = got * c->block_size;
+        a.crypto = f->key ? a.phys : 0;
         if (!e) e = phys_new(c, f, a.phys, got, x.stream);
         if (!e) e = ext_join(c, f, x.stream, x.size, &a);
         if (e) return e;
@@ -588,17 +593,23 @@ static int do_own(struct apfs_ct *c, struct apfs_fs *f, uint64_t id, uint64_t *a
         e = ap_alloc(c, f, n, 1, goal, &a.phys, &got);
         if (!e && target && a.phys != goal) e = HFSP_E_NOSPACE;      /* la place vient d'etre prise */
         if (e) break;
-        a.off = *at; a.len = got * bs; a.crypto = p.crypto;
+        a.off = *at; a.len = got * bs; a.crypto = f->key ? a.phys : p.crypto;
         for (i = 0; i < got && !e; i += copy) {
             uint32_t k = got - i < copy ? (uint32_t)(got - i) : copy;
             if (p.phys) e = c->ops->read(c->ctx, (p.phys + skip / bs + i) * bs, buf, k * bs);
             else memset(buf, 0, k * bs);
+            if (!e && f->key) {         /* chaque bloc est chiffre pour sa place */
+                uint32_t per = bs / XTS_SECTOR;
+                if (p.phys) xts_decrypt(f->key, (p.crypto + skip / bs + i) * per, buf, k * bs);
+                xts_encrypt(f->key, (a.crypto + i) * per, buf, k * bs);
+            }
             if (!e) e = c->ops->write(c->ctx, (a.phys + i) * bs, buf, k * bs);
         }
         /* La plage p devient : son debut, la plage neuve, sa fin. */
         if (!e) e = ext_release(c, f, x.stream, p.off, p.phys ? p.phys + skip / bs : 0, got, cloned(&x));
         if (!e && skip + a.len < p.len) {
-            struct ext t = { a.off + a.len, p.len - skip - a.len, p.phys ? p.phys + skip / bs + got : 0, p.crypto };
+            struct ext t = { a.off + a.len, p.len - skip - a.len, p.phys ? p.phys + skip / bs + got : 0,
+                             crypto_at(f, &p, skip / bs + got) };
             e = ext_put(c, f, x.stream, x.size, &t);
         }
         if (!e && skip) { struct ext h = p; h.len = skip; e = ext_put(c, f, x.stream, x.size, &h); }

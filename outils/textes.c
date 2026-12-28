@@ -7,6 +7,8 @@
 BOOL French(void) { return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_FRENCH; }
 
 static const char *const Table[][2] = {
+    { "Ce volume est protege par BitLocker, qui y reserve des zones que ce format n'evite pas : rien n'y est ecrit.",
+      "This volume is protected by BitLocker, which reserves areas in it that this format does not avoid: nothing is written to it." },
     { "D'autres anomalies ne sont pas affichees.",
       "More errors are not shown." },
     { "des extents",
@@ -323,6 +325,8 @@ static const char *const Table[][2] = {
       "Unreadable folder \"%s\", rebuilt." },
     { "Ce conteneur utilise une fonction inconnue : il n'est ni controle ni repare.",
       "This container uses an unknown feature: it is neither checked nor repaired." },
+    { "Volume %u : chiffre et verrouille, non controle.",
+      "Volume %u: encrypted and locked, not checked." },
     { "Volume %u : chiffre ou scelle, non controle.",
       "Volume %u: encrypted or sealed, not checked." },
     { "Volume %u : controle sans reparation possible (fonction non prise en charge).",

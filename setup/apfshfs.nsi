@@ -11,6 +11,9 @@ Unicode true
 !define NOM     "APFS & HFS+ for Windows"
 !define JOURNAL "SYSTEM\CurrentControlSet\Services\EventLog\System\apfshfsd"
 !define CHKDSK  "Software\VolFormat\Checkers"
+; Clic droit d'un lecteur : outils/menu.c porte le meme numero.
+!define MENU    "Software\Classes\CLSID\{5D1C0F6B-8A3E-4C57-9B1D-2E7F4A6C9035}"
+!define CLIC    "Software\Classes\Drive\shellex\ContextMenuHandlers\ApfsHfs"
 
 !macro OPTIMISER FORMAT
     WriteRegStr HKLM "${CHKDSK}\${FORMAT}" "OptimizeProgram" "$INSTDIR\apfshfs-disk.exe"
@@ -131,6 +134,12 @@ Section
     !insertmacro REMPLACER "$SYSDIR" "uapfs.dll"
     !insertmacro REMPLACER "$SYSDIR" "uhfs+.dll"
     !insertmacro REMPLACER "$SYSDIR" "uhfs.dll"
+    !insertmacro REMPLACER "$SYSDIR" "uapfscrypt.dll"       ; format X: /fs:APFSCRYPT
+    !insertmacro REMPLACER "$INSTDIR" "apfshfs-menu.dll"    ; l'Explorateur peut s'en servir
+    WriteRegStr HKLM "${MENU}" "" "${NOM}"
+    WriteRegStr HKLM "${MENU}\InprocServer32" "" "$INSTDIR\apfshfs-menu.dll"
+    WriteRegStr HKLM "${MENU}\InprocServer32" "ThreadingModel" "Apartment"
+    WriteRegStr HKLM "${CLIC}" "" "{5D1C0F6B-8A3E-4C57-9B1D-2E7F4A6C9035}"
     Delete /REBOOTOK "$INSTDIR\u*.dll"      ; leur place dans les premieres versions
     ; Lance avec Windows, pour que les disques internes soient montes au demarrage comme en NTFS. Sans groupe : le
     ; mode sans echec charge le groupe "File System" ; ainsi il demarre sans ce pilote, meme si celui-ci est en defaut.
@@ -204,7 +213,11 @@ Section "Uninstall"
     Delete /REBOOTOK "$SYSDIR\uapfs.dll"
     Delete /REBOOTOK "$SYSDIR\uhfs+.dll"
     Delete /REBOOTOK "$SYSDIR\uhfs.dll"
+    Delete /REBOOTOK "$SYSDIR\uapfscrypt.dll"
     ${EnableX64FSRedirection}
+    DeleteRegKey HKLM "${CLIC}"
+    DeleteRegKey HKLM "${MENU}"
+    Delete /REBOOTOK "$INSTDIR\apfshfs-menu.dll"
     DeleteRegKey HKLM "${JOURNAL}"
     DeleteRegKey HKLM "${CHKDSK}\APFS"
     DeleteRegKey HKLM "${CHKDSK}\HFS+"

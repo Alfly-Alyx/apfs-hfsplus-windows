@@ -29,4 +29,29 @@ typedef struct {
 #define HFSP_BIG   (64ull << 20)     /* au-dela, comme Windows : rassembler n'apporte presque rien */
 } HFSP_GATHER;
 
+/* Deverrouille un volume APFS chiffre, ou un volume HFS+ chiffre par CoreStorage (Volume = 1). Sur le volume ou, pour qui n'a pas le droit de l'ouvrir, sur son dossier racine : c'est le mot
+ * de passe qui autorise.
+ * Entree : cette structure, suivie de Size octets. HFSP_PASSWORD : le mot de passe en UTF-8, 1024 octets au plus ; il est essaye sur
+ * chaque volume verrouille du conteneur (Volume = 0) ou sur un seul (son numero, a partir de 1). HFSP_RAW_KEYS : des HFSP_KEY rendues
+ * par FSCTL_HFSP_KEYS, avec le privilege SeManageVolumePrivilege. Le driver efface son exemplaire et ne garde que la cle du volume,
+ * en memoire, jusqu'au demontage. ERROR_INVALID_PASSWORD : rien n'a ete ouvert ; ERROR_NOT_SUPPORTED : la cle est dans la puce du Mac. */
+#define FSCTL_HFSP_UNLOCK CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA13, METHOD_BUFFERED, FILE_ANY_ACCESS)
+typedef struct { ULONG Kind, Volume, Size, Zero; } HFSP_UNLOCK;
+#define HFSP_PASSWORD 1u
+#define HFSP_RAW_KEYS 2u
+typedef struct { UCHAR Volume[16], Key[32]; } HFSP_KEY;
+
+/* Cles des volumes deverrouilles, pour que la reparation puisse les lire une fois le volume demonte. Demande le
+ * privilege SeManageVolumePrivilege. Sortie : des HFSP_KEY. */
+#define FSCTL_HFSP_KEYS CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA14, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/* Combien de volumes du disque attendent un mot de passe, et combien ont ete ouverts par un mot de passe. Sur le dossier racine ou le volume. */
+#define FSCTL_HFSP_STATE CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA15, METHOD_BUFFERED, FILE_ANY_ACCESS)
+typedef struct { ULONG Locked, Unlocked; } HFSP_STATE;
+
+/* Reverrouille : tout est ecrit, les cles sont oubliees et le disque est remonte verrouille. Memes endroits, sans etre administrateur,
+ * comme pour ejecter. ERROR_ACCESS_DENIED : un fichier ou un dossier du disque est encore ouvert, rien n'a change.
+ * ERROR_INVALID_PARAMETER : rien n'y est deverrouille. */
+#define FSCTL_HFSP_LOCK CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA16, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 #endif

@@ -111,7 +111,9 @@ static int mount_apfs(struct fs_vol *v)
     memcpy(v->uuid, c->uuid, 8);
     memcpy(v->label, f->label, f->label_len * sizeof(*v->label));
     v->label_len = f->label_len;
-    if (c->nfs == 1 && !f->err) {
+    memset(&v->root, 0, sizeof(v->root));
+    v->create = 0;
+    if (c->nfs == 1 && (!f->err || f->err == HFSP_E_LOCKED || f->key)) {
         int e;
         v->case_sensitive = !f->fold;
         v->root.vol = 1;
@@ -201,6 +203,12 @@ static int mount_broken(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx,
     return e;
 }
 
+static void unmount(struct fs_vol *v)
+{
+    if (v->broken || v->shut) return;
+    if (v->type == FS_APFS) apfs_unmount(&v->u.a); else hfsp_unmount(&v->u.h);
+}
+
 static int mount_any(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size, int kind)
 {
     int e;
@@ -208,7 +216,69 @@ static int mount_any(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, ui
     e = kind == KIND_APFS ? apfs_mount(&v->u.a, ops, ctx, part_size) : hfsp_mount(&v->u.h, ops, ctx, part_size);
     if (e) return e;
     e = kind == KIND_APFS ? mount_apfs(v) : mount_hfsp(v);
-    if (e) fs_unmount(v);
+    if (e) unmount(v);
+    return e;
+}
+
+/* ---- CoreStorage -------------------------------------------------------- */
+
+static void clear(struct fs_vol *v)
+{
+    struct cs_vol *cs = v->cs;
+    memset(v, 0, sizeof(*v));
+    v->cs = cs;
+}
+
+/* Rien ne se lit : le volume se montre quand meme, avec son nom et sa taille, pour que Windows ne propose pas de le formater. */
+static void show_shut(struct fs_vol *v)
+{
+    static const uint16_t name[] = { 'H', 'F', 'S', '+', 0 };
+    clear(v);
+    v->type = FS_HFSP;
+    v->fsname = name;
+    v->shut = v->cs->shut;
+    v->hands_off = 1;
+    v->block_size = 4096; v->total_blocks = v->cs->size / 4096;
+    v->stamp = v->cs->stamp;
+    memcpy(v->uuid, v->cs->uuid, 8);
+    memcpy(v->label, v->cs->label, v->cs->label_len * sizeof(*v->label));
+    v->label_len = v->cs->label_len;
+    v->root.id = v->root.parent = HFSP_ROOT_CNID;
+    v->root.kind = HFSP_DIR; v->root.links = 1; v->root.root = 1;
+}
+
+/* Le volume HFS+ range dans CoreStorage. HFSP_E_UNSUPPORTED : il contient autre chose. */
+static int mount_inside(struct fs_vol *v)
+{
+    struct cs_vol *cs = v->cs;
+    int kind, e;
+    clear(v);
+    e = recognize(&cs_ops, cs, cs->size, &kind);
+    if (!e && kind != KIND_HFSP) e = HFSP_E_UNSUPPORTED;
+    if (!e) e = mount_any(v, &cs_ops, cs, cs->size, kind);
+    if (e == HFSP_E_CORRUPT || e == HFSP_E_NOTFOUND) {
+        e = mount_broken(v, &cs_ops, cs, cs->size, kind, PART_OURS);
+        v->cs = cs;
+        if (e == HFSP_E_NOTHFS) e = HFSP_E_UNSUPPORTED;
+    }
+    if (e) return e;
+    memcpy(v->uuid, cs->uuid, 8);       /* le meme avant et apres le deverrouillage */
+    v->hands_off = !cs->writable || (!v->broken && v->u.h.strange);
+    return HFSP_OK;
+}
+
+static int mount_cs(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+{
+    int e;
+    v->cs = ops->alloc(ctx, sizeof(*v->cs));
+    if (!v->cs) return HFSP_E_NOMEM;
+    e = cs_open(v->cs, ops, ctx, part_size);
+    if (!e && !v->cs->shut) {
+        e = mount_inside(v);
+        if (e == HFSP_E_UNSUPPORTED) { v->cs->shut = HFSP_E_UNSUPPORTED; e = HFSP_OK; }
+    }
+    if (!e && v->cs->shut) show_shut(v);
+    if (e) { ops->free(ctx, v->cs); v->cs = NULL; }
     return e;
 }
 
@@ -219,12 +289,14 @@ int fs_mount_part(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint6
     if (type == PART_FOREIGN) return HFSP_E_NOTHFS;
     e = recognize(ops, ctx, part_size, &kind);
     if (e) return e;
-    if (kind == KIND_NONE) return HFSP_E_NOTHFS;
+    if (is_storage(type, kind)) return mount_cs(v, ops, ctx, part_size);
+    if (kind == KIND_NONE || kind == KIND_CS) return HFSP_E_NOTHFS;
     e = mount_any(v, ops, ctx, part_size, kind);
     if (e == HFSP_E_CORRUPT || e == HFSP_E_NOTFOUND) return mount_broken(v, ops, ctx, part_size, kind, type);
     if (e) return e;
     /* HFS+ dans une enveloppe : la reparation ne sait pas la corriger. */
-    v->hands_off = type == PART_OTHER || kind == KIND_WRAPPED || (v->type == FS_APFS ? apfs_hands_off(&v->u.a) : v->u.h.strange);
+    v->other_part = type == PART_OTHER;
+    v->hands_off = v->other_part || kind == KIND_WRAPPED || (v->type == FS_APFS ? apfs_hands_off(&v->u.a) : v->u.h.strange);
     return HFSP_OK;
 }
 
@@ -233,8 +305,11 @@ int fs_mount(struct fs_vol *v, const struct hfsp_ops *ops, void *ctx, uint64_t p
 
 void fs_unmount(struct fs_vol *v)
 {
-    if (v->broken) return;
-    if (v->type == FS_APFS) apfs_unmount(&v->u.a); else hfsp_unmount(&v->u.h);
+    unmount(v);
+    if (!v->cs) return;
+    cs_close(v->cs);
+    v->cs->ops->free(v->cs->ctx, v->cs);
+    v->cs = NULL;
 }
 
 static int lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
@@ -433,17 +508,46 @@ static int rsrc_map(struct fs_vol *v, const struct fs_info *i, struct fs_map *m,
     return apfs_map_file(&v->u.a, vol_of(v, i), &a, &m->u.a);
 }
 
+/* Place vue par le moteur : pour un volume sous CoreStorage, celle du volume logique. */
+static int map_at(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *disk, uint64_t *run)
+{
+    uint64_t tweak;
+    return v->type == FS_APFS ? apfs_map_offset(&m->u.a, off, disk, run, &tweak) : hfsp_map_offset(&v->u.h, &m->u.h, off, disk, run);
+}
+
+static const struct xts_key *map_key(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *unit)
+{
+    uint64_t disk, run, tweak;
+    if (v->type != FS_APFS || !m->u.a.key || apfs_map_offset(&m->u.a, off, &disk, &run, &tweak) || disk == APFS_HOLE) return NULL;
+    *unit = tweak * (v->block_size / XTS_SECTOR) + off % v->block_size / XTS_SECTOR;
+    return m->u.a.key;
+}
+
 static int map_read(struct fs_vol *v, const struct fs_map *m, uint64_t off, uint8_t *b, uint32_t len)
 {
     const struct hfsp_ops *ops = v->type == FS_APFS ? v->u.a.ops : v->u.h.ops;
     void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
+    const struct xts_key *key;
+    uint8_t sector[XTS_SECTOR];
     while (len) {
-        uint64_t disk, run;
+        uint64_t disk, run, unit;
         uint32_t n = len;
-        int e = fs_map_offset(v, m, off, &disk, &run);
+        int e = map_at(v, m, off, &disk, &run);
         if (e) return e;
         if (run < n) n = (uint32_t)run;
-        if (disk == FS_HOLE) memset(b, 0, n); else e = ops->read(ctx, disk, b, n);
+        if (disk == FS_HOLE) memset(b, 0, n);
+        else if ((key = map_key(v, m, off, &unit)) != NULL) {        /* par secteurs entiers */
+            uint32_t skip = (uint32_t)(off % XTS_SECTOR);
+            if (!skip && n >= XTS_SECTOR) {
+                n &= ~(XTS_SECTOR - 1);
+                e = ops->read(ctx, disk, b, n);
+                if (!e) xts_decrypt(key, unit, b, n);
+            } else {
+                if (n > XTS_SECTOR - skip) n = XTS_SECTOR - skip;
+                e = ops->read(ctx, disk - skip, sector, XTS_SECTOR);
+                if (!e) { xts_decrypt(key, unit, sector, XTS_SECTOR); memcpy(b, sector + skip, n); }
+            }
+        } else e = ops->read(ctx, disk, b, n);
         if (e) return e;
         off += n; b += n; len -= n;
     }
@@ -868,7 +972,7 @@ static void set_link(struct fs_vol *v, struct fs_info *i)
 int fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name, uint32_t len,
               struct fs_info *out, uint16_t *real, uint16_t *real_len)
 {
-    int e = v->broken ? HFSP_E_CORRUPT : lookup(v, dir, name, len, out, real, real_len);
+    int e = v->broken ? HFSP_E_CORRUPT : v->shut ? v->shut : lookup(v, dir, name, len, out, real, real_len);
     if (!e) set_link(v, out);
     return e;
 }
@@ -876,7 +980,7 @@ int fs_lookup(struct fs_vol *v, const struct fs_info *dir, const uint16_t *name,
 int fs_readdir(struct fs_vol *v, const struct fs_info *dir, struct fs_pos *pos,
                uint16_t *name, uint16_t *len, struct fs_info *out)
 {
-    int e = v->broken ? HFSP_E_CORRUPT : next_entry(v, dir, pos, name, len, out);
+    int e = v->broken ? HFSP_E_CORRUPT : v->shut ? v->shut : next_entry(v, dir, pos, name, len, out);
     if (!e) set_link(v, out);
     return e;
 }
@@ -897,7 +1001,70 @@ void fs_map_free(struct fs_vol *v, struct fs_map *m)
 
 int fs_map_offset(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *disk, uint64_t *run)
 {
-    return v->type == FS_APFS ? apfs_map_offset(&m->u.a, off, disk, run) : hfsp_map_offset(&v->u.h, &m->u.h, off, disk, run);
+    uint64_t left;
+    int e = map_at(v, m, off, disk, run);
+    if (e || !v->cs || *disk == FS_HOLE) return e;
+    e = cs_map(v->cs, *disk, disk, &left);
+    if (*run > left) *run = left;
+    return e;
+}
+
+const struct xts_key *fs_map_key(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *unit)
+{
+    uint64_t disk, run;
+    if (!v->cs) return map_key(v, m, off, unit);
+    if (!v->cs->key || map_at(v, m, off, &disk, &run) || disk == FS_HOLE) return NULL;
+    *unit = disk / XTS_SECTOR;
+    return v->cs->key;
+}
+
+uint32_t fs_volumes(const struct fs_vol *v)
+{ return v->cs ? v->cs->encrypted || v->shut : v->type == FS_APFS && !v->broken ? v->u.a.nfs : 0; }
+
+int fs_locked(const struct fs_vol *v, uint32_t vol)
+{ return vol && vol <= fs_volumes(v) && (v->cs ? v->shut != 0 : v->u.a.fs[vol - 1].err == HFSP_E_LOCKED); }
+
+const uint8_t *fs_uuid(const struct fs_vol *v, uint32_t vol) { return v->cs ? v->cs->uuid : v->u.a.fs[vol - 1].uuid; }
+
+int fs_get_key(const struct fs_vol *v, uint32_t vol, uint8_t key[32])
+{
+    const struct xts_key *k = !vol || vol > fs_volumes(v) ? NULL : v->cs ? v->cs->key : v->u.a.fs[vol - 1].key;
+    if (!k) return HFSP_E_NOTFOUND;
+    xts_raw(k, key);
+    return HFSP_OK;
+}
+
+int fs_find_key(struct fs_vol *v, uint32_t vol, const uint8_t *pass, uint32_t len, uint8_t key[32])
+{
+    if (!vol || vol > fs_volumes(v)) return HFSP_E_INVAL;
+    return v->cs ? cs_find_key(v->cs, pass, len, key) : apfs_find_key(&v->u.a, &v->u.a.fs[vol - 1], pass, len, key);
+}
+
+int fs_set_key(struct fs_vol *v, uint32_t vol, const uint8_t key[32])
+{
+    int e, was;
+    if (!vol || vol > fs_volumes(v) || v->writable) return HFSP_E_INVAL;
+    if (v->cs) {
+        e = cs_set_key(v->cs, key);
+        if (e) return e;
+        e = mount_inside(v);
+        if (e) { cs_lock(v->cs); show_shut(v); }
+        return e;
+    }
+    e = apfs_set_key(&v->u.a, &v->u.a.fs[vol - 1], key);
+    if (e && !v->u.a.fs[vol - 1].key) return e;     /* sinon le volume est ouvert, mais abime */
+    was = mount_apfs(v);
+    v->hands_off = v->other_part || apfs_hands_off(&v->u.a);
+    return e ? e : was;
+}
+
+int fs_unlock(struct fs_vol *v, uint32_t vol, const uint8_t *pass, uint32_t len)
+{
+    uint8_t key[32];
+    int e = fs_find_key(v, vol, pass, len, key);
+    if (!e) e = fs_set_key(v, vol, key);
+    crypt_wipe(key, sizeof(key));
+    return e;
 }
 
 /* ---- ecriture --------------------------------------------------------- */
@@ -927,6 +1094,8 @@ int fs_rw_begin(struct fs_vol *v, uint32_t sector, uint64_t gmt, int32_t tz)
     int e;
     v->tz = tz;
     if (v->broken) return HFSP_E_CORRUPT;
+    if (v->shut) return v->shut;
+    if (v->cs && !v->cs->writable) return HFSP_E_READONLY;
     if (v->type == FS_APFS) {
         e = apfs_rw_begin(&v->u.a, sector, nt_to_ns(gmt));
         if (!e && v->root.vol && vol_of(v, &v->root)->ro) {     /* seul volume montre, et pas modifiable */
@@ -1103,11 +1272,13 @@ int fs_unpack(struct fs_vol *v, struct fs_info *i)
             memset(buf + n, 0, whole - n);
             e = fs_pack_read(v, p, at, buf, n);
             while (!e && k < whole) {
-                uint64_t disk, run;
-                e = fs_map_offset(v, &m, at + k, &disk, &run);
+                const struct xts_key *key;
+                uint64_t disk, run, unit;
+                e = map_at(v, &m, at + k, &disk, &run);
                 if (!e && (disk == FS_HOLE || !run)) e = HFSP_E_CORRUPT;
                 if (e) break;
                 if (run > whole - k) run = whole - k;
+                if ((key = map_key(v, &m, at + k, &unit)) != NULL) xts_encrypt(key, unit, buf + k, (uint32_t)run);
                 e = ops->write(ctx, disk, buf + k, (uint32_t)run);
                 k += (uint32_t)run;
             }

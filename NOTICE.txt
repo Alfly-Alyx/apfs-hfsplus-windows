@@ -37,6 +37,9 @@ Ce projet reprend le travail de :
   https://www.kernel.org
 - Matt Wu, Bo Brantén and the other authors of Ext4Fsd: structure of the driver, no code copied, GPL version 2.
   https://github.com/bobranten/Ext4Fsd
+- Pavel Tobias (cryptsetup, lib/fvault2, LGPL version 2.1 or later) and Julian A. Loy (atlas-corestorage, MIT): knowledge of the CoreStorage format used
+  in core/cs.c, no code copied.
+  https://gitlab.com/cryptsetup/cryptsetup and https://github.com/05Narwhal/atlas-corestorage
 - Unicode, Inc.: character data in format/apfs/unicode.c and core/apfs_tables.c.
   Copyright (C) 1991-2018 Unicode, Inc. All rights reserved. Distributed under the Terms of Use in
   http://www.unicode.org/copyright.html.

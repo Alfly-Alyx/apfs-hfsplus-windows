@@ -47,7 +47,7 @@ if (Test-Path "$Kit\ancien.exe") {
     Voir 'ancien driver retire' { "$(Test-Path "$cleSvc\openhfsp") $(Test-Path C:\Windows\System32\drivers\openhfsp.sys) $(Test-Path "$cleDes\OpenHfsPlus") $(Test-Path "$env:ProgramFiles\OpenHfsPlus")" } 'False False False False'
     Voir 'ancienne tache retiree' { @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -match 'OpenHFS' }).Count } 0
 }
-Voir 'fichiers installes' { ((Get-ChildItem $prog).Name | Sort-Object) -join ' ' } (('apfshfs-disk.exe apfshfs-format.dll Desinstaller.exe enregistrer.cmd LICENCE.txt NOTICE.txt optimisation.ps1 volformat.ps1' -split ' ' | Sort-Object) -join ' ')
+Voir 'fichiers installes' { ((Get-ChildItem $prog).Name | Sort-Object) -join ' ' } (('apfshfs-disk.exe apfshfs-format.dll apfshfs-menu.dll Desinstaller.exe enregistrer.cmd LICENCE.txt NOTICE.txt optimisation.ps1 volformat.ps1' -split ' ' | Sort-Object) -join ' ')
 Voir 'DLL de reparation dans System32' { ('uapfs', 'uhfs+', 'uhfs' | ForEach-Object { Test-Path "C:\Windows\System32\$_.dll" }) -join ' ' } 'True True True'
 Voir 'aucun nom d editeur' { $u = Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ApfsHfs; "$($u.DisplayName)|$($u.Publisher)|$((Get-ChildItem $prog -Recurse).VersionInfo.CompanyName -join '')" } 'APFS & HFS+ for Windows (test)||'
 Voir 'VolFormat installe' { Test-Path "$env:ProgramFiles\VolFormat\VolFormat.exe" }

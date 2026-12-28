@@ -9,6 +9,7 @@
 #define FS_H
 #include "hfsp.h"
 #include "apfs.h"
+#include "cs.h"
 #include "recognize.h"
 
 #define FS_NAME_MAX HFSP_NAME_MAX
@@ -38,6 +39,7 @@ struct fs_map { union { struct hfsp_map h; struct apfs_map a; } u; };
 struct fs_vol {
     enum fs_type type;
     union { struct hfsp_vol h; struct apfs_ct a; } u;
+    struct cs_vol *cs;          /* couche CoreStorage sous u.h ; nul en general */
     const uint16_t *fsname;     /* "HFS+", "HFS", "APFS" ; fini par un zero */
     uint16_t label[HFSP_NAME_MAX];
     uint16_t label_len;
@@ -53,6 +55,8 @@ struct fs_vol {
                                  * volume a Windows, qui propose alors de le reparer. */
     uint8_t hands_off;          /* unclean et damaged ne doivent rien annoncer : fonction inconnue, reparation impossible, ou partition
                                  * d'un autre type. La reparation serait inutile, ou detruirait des donnees. */
+    uint8_t other_part;         /* partition d'un autre type */
+    int8_t shut;                /* CoreStorage pas ouvert : racine sans contenu, toute lecture rend cette erreur. Voir cs.h. */
     uint8_t writable;           /* fs_rw_begin a reussi */
     int32_t tz;                 /* HFS simple : heure locale - GMT, en secondes */
     struct fs_info root;
@@ -90,6 +94,25 @@ int  fs_unpack(struct fs_vol *v, struct fs_info *i);
 void fs_map_free(struct fs_vol *v, struct fs_map *m);
 /* *disk = FS_HOLE : ces octets sont des zeros. */
 int  fs_map_offset(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *disk, uint64_t *run);
+/* Volume chiffre : cle des donnees, et numero XTS du secteur de 512 octets qui contient off ; les suivants se suivent jusqu'au bout de la
+ * plage. Nul : donnees en clair, ou trou. */
+const struct xts_key *fs_map_key(const struct fs_vol *v, const struct fs_map *m, uint64_t off, uint64_t *unit);
+
+/* ---- volumes chiffres ---------------------------------------------------
+ * Un conteneur dont un volume est chiffre se monte comme un autre ; ce volume rend HFSP_E_LOCKED jusqu'a fs_unlock. La racine montree
+ * garde son numero et ses noms : ce qui etait ouvert peut le rester. vol : numero du volume dans le conteneur, a partir de 1.
+ * De meme pour un volume HFS+ sous CoreStorage, seul de son genre : numero 1.
+ * pass : UTF-8. Refuse entre fs_rw_begin et fs_rw_end. */
+int  fs_unlock(struct fs_vol *v, uint32_t vol, const uint8_t *pass, uint32_t len);
+/* Les deux temps de fs_unlock : voir apfs_find_key. */
+int  fs_find_key(struct fs_vol *v, uint32_t vol, const uint8_t *pass, uint32_t len, uint8_t key[32]);
+int  fs_set_key(struct fs_vol *v, uint32_t vol, const uint8_t key[32]);
+/* Nombre de volumes du conteneur ; 0 pour un volume qui ne se verrouille pas. */
+uint32_t fs_volumes(const struct fs_vol *v);
+int  fs_locked(const struct fs_vol *v, uint32_t vol);
+const uint8_t *fs_uuid(const struct fs_vol *v, uint32_t vol);           /* 16 octets */
+/* Cle d'un volume deverrouille, pour fs_set_key. HFSP_E_NOTFOUND : verrouille, ou en clair. */
+int  fs_get_key(const struct fs_vol *v, uint32_t vol, uint8_t key[32]);
 
 /* ---- ecriture : memes regles que dans hfsp.h --------------------------- */
 /* gmt : heure Windows ; tz : secondes a lui ajouter pour l'heure locale. */

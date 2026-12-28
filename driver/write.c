@@ -191,18 +191,22 @@ static NTSTATUS ZeroDisk(PHFSP_FCB Fcb, ULONGLONG From, ULONGLONG To)
     To = (To + Mask) & ~(ULONGLONG)Mask;
     while (From < To && NT_SUCCESS(Status)) {
         ULONG Head = (ULONG)From & Mask, n;
-        uint64_t Disk, Run;
+        const struct xts_key *Key;
+        uint64_t Disk, Run, Unit;
         int e;
         From -= Head;
         e = fs_map_offset(&Vcb->V, &Fcb->Map, From, &Disk, &Run);
         if (e || Disk == FS_HOLE) { Status = STATUS_FILE_CORRUPT_ERROR; break; }
         n = (ULONG)min(min(Run, (uint64_t)(To - From)), (uint64_t)ZERO_CHUNK);
+        Key = fs_map_key(&Vcb->V, &Fcb->Map, From, &Unit);
         if (Head) {                     /* garder le debut du secteur */
             n = Vcb->Sector;
             Status = HfspDiskRead(Vcb->Target, Vcb->Sector, Disk, Buf, n, FALSE);
+            if (Key) xts_decrypt(Key, Unit, Buf, n);
             RtlZeroMemory(Buf + Head, n - Head);
         }
-        if (NT_SUCCESS(Status)) Status = HfspDiskWrite(Vcb->Target, Disk, Buf, n, FALSE);
+        if (NT_SUCCESS(Status) && Key) Status = HfspDiskSeal(Vcb, Key, Unit, Disk, Buf, n);
+        else if (NT_SUCCESS(Status)) Status = HfspDiskWrite(Vcb->Target, Disk, Buf, n, FALSE);
         if (Head) RtlZeroMemory(Buf, Head);
         From += n;
     }
@@ -215,10 +219,11 @@ static NTSTATUS WriteDirect(PHFSP_FCB Fcb, PIRP Irp, ULONGLONG Off, ULONG Len)
 {
     PHFSP_VCB Vcb = Fcb->Vcb;
     ULONG Done = 0;
-    PVOID Va;
-    NTSTATUS Status = Fcb->MapStale ? STATUS_INSUFFICIENT_RESOURCES : HfspMapUser(Irp, Len, IoReadAccess, &Va);
+    PUCHAR Va;
+    NTSTATUS Status = Fcb->MapStale ? STATUS_INSUFFICIENT_RESOURCES : HfspMapUser(Irp, Len, IoReadAccess, (PVOID *)&Va);
     while (NT_SUCCESS(Status) && Done < Len) {
-        uint64_t Disk, Run;
+        const struct xts_key *Key;
+        uint64_t Disk, Run, Unit;
         ULONG n;
         int e;
         if (Vcb->Dead) return STATUS_VOLUME_DISMOUNTED;
@@ -226,7 +231,9 @@ static NTSTATUS WriteDirect(PHFSP_FCB Fcb, PIRP Irp, ULONGLONG Off, ULONG Len)
         if (e || Disk == FS_HOLE || Disk >= Vcb->Size) return STATUS_FILE_CORRUPT_ERROR;
         n = (ULONG)min(min(Run, (uint64_t)MAX_IO), (uint64_t)(Len - Done));
         if (n & (Vcb->Sector - 1)) return STATUS_FILE_CORRUPT_ERROR;
-        Status = HfspDiskMdl(Vcb->Target, Disk, Irp->MdlAddress, Done, n, FALSE, TRUE);
+        Key = fs_map_key(&Vcb->V, &Fcb->Map, Off + Done, &Unit);
+        Status = Key ? HfspDiskSeal(Vcb, Key, Unit, Disk, Va + Done, n) :
+                       HfspDiskMdl(Vcb->Target, Disk, Irp->MdlAddress, Done, n, FALSE, TRUE);
         Done += n;
     }
     return Status;
@@ -333,6 +340,13 @@ NTSTATUS HfspResize(PHFSP_FCB Fcb, PFILE_OBJECT Fo, LONGLONG Size)
     return Status;
 }
 
+/* Windows peut-il lire et ecrire ce fichier dans le cache sans passer par le driver ? Main tenu exclusif. */
+VOID HfspFastIo(PHFSP_FCB Fcb)
+{
+    Fcb->Header.IsFastIoPossible = Fcb->Kind != FcbFile || Fcb->Info.compressed || Fcb->Vcb->Closing ? FastIoIsNotPossible :
+        FsRtlAreThereCurrentFileLocks(&Fcb->Locks) ? FastIoIsQuestionable : FastIoIsPossible;
+}
+
 /* Fichier compresse par macOS, ouvert en ecriture : il redevient ordinaire. Main tenu exclusif. Paging l'est aussi
  * jusqu'au bout : une lecture en cours suivrait sinon des blocs deja rendus. */
 NTSTATUS HfspUnpack(PHFSP_FCB Fcb)
@@ -354,7 +368,7 @@ NTSTATUS HfspUnpack(PHFSP_FCB Fcb)
         Fcb->Map = Map;                 /* il n'y en avait pas */
         Fcb->MapStale = m != HFSP_OK;
         Fcb->Header.AllocationSize.QuadPart = (LONGLONG)max(Info.alloc, Info.size);
-        Fcb->Header.IsFastIoPossible = FsRtlAreThereCurrentFileLocks(&Fcb->Locks) ? FastIoIsQuestionable : FastIoIsPossible;
+        HfspFastIo(Fcb);
     }
     ExReleaseResourceLite(&Fcb->Paging);
     return HfspStatus(e);
@@ -387,7 +401,8 @@ NTSTATUS HfspFlushFile(PHFSP_FCB Fcb)
 
     if (Fcb->Kind != FcbFile || (!Fcb->Dirty && !Fcb->Section.DataSectionObject)) return STATUS_SUCCESS;
     ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
-    if (Fcb->Deleted || Vcb->Dead) goto out;
+    if (Fcb->Deleted) goto out;
+    if (Vcb->Dead) { Status = STATUS_VOLUME_DISMOUNTED; goto out; }
     Iosb.Status = STATUS_SUCCESS;
     if (Fcb->Section.DataSectionObject) CcFlushCache(&Fcb->Section, NULL, 0, &Iosb);
     Status = Iosb.Status;
@@ -459,11 +474,27 @@ NTSTATUS HfspFlushVolume(PHFSP_VCB Vcb, BOOLEAN Held)
     return Status;
 }
 
+/* Vcb.Lock tenu exclusif. Une ecriture commencee avant finit ici ; les suivantes voient Closing et attendent Vcb.Lock.
+ * A faire avant de vider puis de purger : ce qui serait accepte entre les deux serait perdu sans que le programme le sache. */
+VOID HfspSetClosing(PHFSP_VCB Vcb, BOOLEAN Closing)
+{
+    PLIST_ENTRY l;
+    Vcb->Closing = Closing;
+    for (l = Vcb->Fcbs.Flink; l != &Vcb->Fcbs; l = l->Flink) {
+        PHFSP_FCB Fcb = CONTAINING_RECORD(l, HFSP_FCB, Link);
+        if (Fcb->Kind != FcbFile) continue;
+        ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
+        HfspFastIo(Fcb);
+        ExReleaseResourceLite(&Fcb->Main);
+    }
+}
+
 /* Vide tout et marque le volume ferme. Global.Lock et Vcb.Lock tenus exclusifs. */
 VOID HfspEndWrites(PHFSP_VCB Vcb)
 {
     int e;
     if (!Vcb->V.writable || Vcb->Dead) return;
+    HfspSetClosing(Vcb, TRUE);
     (VOID)HfspFlushVolume(Vcb, TRUE);
     HfspMetaEnter(Vcb);
     e = fs_rw_end(&Vcb->V);
@@ -476,13 +507,16 @@ VOID HfspBeginWrites(PHFSP_VCB Vcb)
 {
     LARGE_INTEGER Now, Local;
     int e;
-    if (Global.ReadOnly || Vcb->WriteProtected || Vcb->V.writable || Vcb->Dead) return;
+    if (Vcb->Dead) return;
+    if (Global.ReadOnly || Vcb->WriteProtected || Vcb->V.writable) goto out;
     KeQuerySystemTime(&Now);
     ExSystemTimeToLocalTime(&Now, &Local);
     ExAcquireResourceExclusiveLite(&Vcb->Meta, TRUE);
     e = fs_rw_begin(&Vcb->V, Vcb->Sector, (uint64_t)Now.QuadPart, (int32_t)((Local.QuadPart - Now.QuadPart) / 10000000));
     ExReleaseResourceLite(&Vcb->Meta);
     if (e) DbgPrint("apfshfsd : volume en lecture seule (%d)\n", e);
+out:
+    if (Vcb->Closing) HfspSetClosing(Vcb, FALSE);
 }
 
 /* Valide chaque volume modifie, toutes les 2 secondes au plus. */
@@ -583,7 +617,7 @@ NTSTATUS HfspWriteFile(PHFSP_VCB Vcb, PHFSP_FCB Fcb, PIRP Irp, PIO_STACK_LOCATIO
     PFILE_OBJECT Fo = Sp->FileObject;
     LARGE_INTEGER Off = Sp->Parameters.Write.ByteOffset;
     ULONG Len = Sp->Parameters.Write.Length;
-    BOOLEAN PagingIo = (Irp->Flags & IRP_PAGING_IO) != 0, Direct = (Irp->Flags & IRP_NOCACHE) != 0, Done = FALSE;
+    BOOLEAN PagingIo = (Irp->Flags & IRP_PAGING_IO) != 0, Direct = (Irp->Flags & IRP_NOCACHE) != 0, Done = FALSE, Closed;
     NTSTATUS Status = STATUS_SUCCESS;
     LONGLONG Old;
 
@@ -599,7 +633,6 @@ NTSTATUS HfspWriteFile(PHFSP_VCB Vcb, PHFSP_FCB Fcb, PIRP Irp, PIO_STACK_LOCATIO
         if (Off.QuadPart < 0 || (Off.LowPart & (Vcb->Sector - 1))) return STATUS_INVALID_PARAMETER;
         return WriteValid(Fcb, Fo, Irp, (ULONGLONG)Off.QuadPart, Len, TRUE);
     }
-    if (!fs_can_write(&Vcb->V, &Fcb->Info)) return STATUS_MEDIA_WRITE_PROTECTED;
     if (Fcb->Info.compressed || Fcb->Info.kind != HFSP_FILE) return STATUS_ACCESS_DENIED;
     if (Direct) {                       /* une faute de page ici prendrait Paging : avant les verrous */
         PVOID Va;
@@ -609,7 +642,21 @@ NTSTATUS HfspWriteFile(PHFSP_VCB Vcb, PHFSP_FCB Fcb, PIRP Irp, PIO_STACK_LOCATIO
         (VOID)CcCanIWrite(Fo, Len, TRUE, FALSE);
     }
 
-    ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
+    /* Volume en train d'etre vide pour de bon : attendre la fin, puis refuser, ou reprendre s'il s'est rouvert. Accepter
+     * maintenant ferait perdre cette ecriture sans que le programme le sache. */
+    for (;;) {
+        ExAcquireResourceExclusiveLite(&Fcb->Main, TRUE);
+        if (!Vcb->Closing) break;
+        ExReleaseResourceLite(&Fcb->Main);
+        ExAcquireResourceSharedLite(&Vcb->Lock, TRUE);
+        Closed = Vcb->Closing;
+        ExReleaseResourceLite(&Vcb->Lock);
+        if (Closed) return STATUS_VOLUME_DISMOUNTED;
+    }
+    if (!fs_can_write(&Vcb->V, &Fcb->Info)) {
+        ExReleaseResourceLite(&Fcb->Main);
+        return Vcb->Dead ? STATUS_VOLUME_DISMOUNTED : STATUS_MEDIA_WRITE_PROTECTED;
+    }
     Old = Fcb->Header.FileSize.QuadPart;
     __try {
         if (Off.HighPart == -1 && Off.LowPart == FILE_USE_FILE_POINTER_POSITION) Off = Fo->CurrentByteOffset;

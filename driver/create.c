@@ -78,7 +78,7 @@ static NTSTATUS GetFcb(PHFSP_VCB Vcb, FCB_KIND Kind, const struct fs_info *Info,
         Fcb->Header.ValidDataLength.QuadPart = (LONGLONG)Info->size;
         Fcb->Header.AllocationSize.QuadPart =
             (LONGLONG)max(Info->alloc, Info->size);
-        if (!Info->compressed) Fcb->Header.IsFastIoPossible = FastIoIsPossible;
+        HfspFastIo(Fcb);
     } else if (Kind == FcbVolume) {
         Fcb->Header.FileSize.QuadPart = Fcb->Header.ValidDataLength.QuadPart =
             Fcb->Header.AllocationSize.QuadPart = (LONGLONG)Vcb->Size;
