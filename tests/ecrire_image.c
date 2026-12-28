@@ -66,7 +66,7 @@ static uint64_t rs;
 static uint32_t rnd(uint32_t n) { rs = rs * 6364136223846793005ull + 1442695040888963407ull; return n ? (uint32_t)((rs >> 33) % n) : 0; }
 
 /* ---- modele : tableau d'objets ---- */
-struct obj { int used, dir, parent; uint64_t cnid; uint16_t name[64]; int len; uint32_t seed; uint64_t size; };
+struct obj { int used, dir, parent, mark; uint64_t cnid; uint16_t name[64]; int len; uint32_t seed; uint64_t size; };
 #define MAXO 6000
 static struct obj m[MAXO]; static int nobj, plain, presser;      /* PRESSER=1 : compresse et decompresse aussi des fichiers */
 static long npress, nunpress, nogain, npfull, ndropped, nmarks;
@@ -219,10 +219,11 @@ static int press(void)
     struct fs_info inf; struct fs_press *p; int e, done = 0, i = pick(rnd(8) ? 0 : 1);
     if (!i) return 0;
     if ((e = get(i, &inf)) == HFSP_E_NOMEM) return e; else if (e) DIE("compresser : introuvable %d", e);
-    if (m[i].dir) {
+    if (m[i].dir || !rnd(5)) {
         int on = (int)rnd(2);
         if ((e = fs_mark(&vol, &inf, on))) return e;
-        if (fs_marked(&vol, &inf) != on) DIE("marque de dossier"); nmarks++; return 0;
+        m[i].mark = on;
+        nmarks++; return 0;
     }
     if (inf.compressed) { e = fs_unpack(&vol, &inf); if (!e && inf.compressed) DIE("encore compresse"); nunpress += !e; if (e == HFSP_E_NOSPACE) npfull++; return e; }
     e = fs_press_begin(&vol, &inf, &p);
@@ -258,7 +259,7 @@ static int op(void)
         if (t >= 0) { if (e != HFSP_E_EXIST) DIE("creation d'un nom present : %d", e); return 0; }
         if (e) return e;
         i = nobj++; m[i].used = 1; m[i].dir = w < 8; m[i].parent = d; m[i].cnid = inf.id; m[i].len = l; memcpy(m[i].name, n, sizeof(n));
-        m[i].size = 0; m[i].seed = rnd(0x7fffffff);
+        m[i].size = 0; m[i].seed = rnd(0x7fffffff); m[i].mark = 0;
         if (inf.kind != (w < 8 ? HFSP_DIR : HFSP_FILE)) DIE("genre");
     } else if (w < 60) {                        /* agrandir et ecrire */
         i = pick(0); if (!i) return 0;
@@ -334,6 +335,7 @@ static int compare(struct fs_vol *v, const struct obj *o, int n, int say)
         e = fs_lookup(v, D(o[o[i].parent].cnid), o[i].name, (uint32_t)o[i].len, &inf, nm, &l);
         if (e || inf.id != o[i].cnid || (inf.kind == HFSP_DIR) != o[i].dir || l != o[i].len || memcmp(nm, o[i].name, 2 * l) ||
             (!o[i].dir && inf.size > o[i].size)) { bad++; if (say) fprintf(stderr, "objet %d : %d\n", i, e); continue; }
+        if (presser && nomem < 0 && fs_marked(v, &inf) != o[i].mark) { bad++; if (say) fprintf(stderr, "marque %d\n", i); }
         if (!o[i].dir) {
             struct fs_map map; uint64_t off = 0;
             if (inf.size != o[i].size) { partial++; if (say) fprintf(stderr, "taille %d : %llu au lieu de %llu\n", i, (unsigned long long)inf.size, (unsigned long long)o[i].size); }

@@ -1075,6 +1075,7 @@ static __attribute__((noinline)) int put_header(struct hfsp_vol *v, int clean)
         wb32(h + 48, st->free_blocks); wb32(h + 52, st->next_alloc);
         wb32(h + 64, st->next_cnid); wb32(h + 68, be32(h + 68) + 1);
         put_forks(h + 192, &st->ext); put_forks(h + 272, &st->cat); put_forks(h + 352, &st->attr);
+        if (st->attr.blocks && !be32(h + 360)) wb32(h + 360, v->w->attr.clump);        /* arbre des attributs cree : voir attr_tree */
     }
     e = hi_write(v, hi_vh_off(v), h, 512);
     if (!e && st->alt) e = hi_write(v, v->part_size - 1024, h, 512);
@@ -1326,12 +1327,51 @@ static int resize(struct hfsp_vol *v, uint32_t parent, uint32_t cnid, uint64_t s
     return e;
 }
 
+/* Arbre des attributs d'un volume qui n'en a pas (formate avant Mac OS X 10.4) : vide, un noeud d'en-tete. */
+#define ATTR_NODE 8192u
+static __attribute__((noinline)) int attr_tree(struct hfsp_vol *v)
+{
+    struct hfsp_w *w = v->w;
+    struct hfsp_btree *bt = &w->attr;
+    struct hfsp_fork *f = &w->st.attr;
+    uint32_t bs = v->block_size, unit = ATTR_NODE > bs ? ATTR_NODE / bs : 1, avail, add;
+    uint64_t want = (uint64_t)v->total_blocks * bs / 256;
+    uint8_t *n = w->nb;
+    int e;
+    if (want > 4u << 20) want = 4u << 20;
+    add = (uint32_t)(want / bs / unit + 1) * unit;
+    while (add < 8 * ATTR_NODE / bs) add += unit;
+    avail = w->st.free_blocks > w->res_count ? w->st.free_blocks - w->res_count : 0;
+    if (add > avail / 4) add = (8 * ATTR_NODE / bs / unit + 1) * unit;
+    memset(f, 0, sizeof(*f));
+    w->changed = 1;
+    e = fork_extend(v, CNID_ATTR, 0, f, add);
+    if (e) return e;
+    f->size = (uint64_t)f->blocks * bs / ATTR_NODE * ATTR_NODE;
+    hfsp_map_free(v, &bt->map);
+    memset(bt, 0, sizeof(*bt));
+    e = hfsp_map_fork(v, CNID_ATTR, 0, f, &bt->map);
+    if (e) return e;
+    bt->size = f->size; bt->node_size = ATTR_NODE; bt->max_key = 266; bt->big_index = 1; bt->cnid = CNID_ATTR;
+    bt->node_count = (uint32_t)(f->size / ATTR_NODE); bt->free_nodes = bt->node_count - 1; bt->clump = (uint32_t)f->size;
+    e = zero_blocks(v, &bt->map, 0, (uint64_t)f->blocks * bs);
+    if (e) return e;
+    memset(n, 0, ATTR_NODE);
+    n[8] = 1; wb16(n + 10, 3);
+    wb16(n + 32, ATTR_NODE); wb16(n + 34, bt->max_key); wb32(n + 36, bt->node_count); wb32(n + 40, bt->free_nodes);
+    wb32(n + 46, bt->clump); wb32(n + 52, 6);
+    n[248] = 0x80;                              /* le noeud d'en-tete */
+    wb16(n + ATTR_NODE - 2, 14); wb16(n + ATTR_NODE - 4, 120); wb16(n + ATTR_NODE - 6, 248); wb16(n + ATTR_NODE - 8, ATTR_NODE - 8);
+    w->st.alt = 1;
+    return node_write(v, bt, 0, 0, n, ATTR_NODE);
+}
+
 /* Attribut range dans l'arbre ; remplace celui de ce nom. rec : tampon de la taille d'un noeud. */
 static __attribute__((noinline)) int attr_put(struct hfsp_vol *v, uint32_t cnid, const char *name, const uint8_t *data, uint32_t len, uint8_t *rec)
 {
     struct attr_key w;
     uint32_t i, n;
-    int left, e = attrs_delete(v, cnid, name, &left);
+    int left, e = v->w->st.attr.blocks ? attrs_delete(v, cnid, name, &left) : attr_tree(v);
     if (e) return e;
     w.id = cnid; w.start = 0; w.len = (uint32_t)strlen(name);
     n = 14 + 2 * w.len;
@@ -1347,10 +1387,10 @@ static __attribute__((noinline)) int attr_put(struct hfsp_vol *v, uint32_t cnid,
 uint32_t hfsp_attr_max(const struct hfsp_vol *v, const char *name)
 {
     uint32_t n = 14 + 2 * (uint32_t)strlen(name) + 17, max;
-    if (v->plain || !v->w || !v->w->rw || !v->w->st.attr.blocks || v->w->attr.node_size < 512) return 0;
-    max = v->w->attr.node_size / 2;
+    if (v->plain || !v->w || !v->w->rw) return 0;
+    max = (v->w->st.attr.blocks ? v->w->attr.node_size : ATTR_NODE) / 2;
     if (max > sizeof(v->w->ents)) max = sizeof(v->w->ents);
-    return max - n - 8;
+    return max > n + 8 ? max - n - 8 : 0;
 }
 
 struct packed { uint32_t parent, cnid, len; uint64_t size, packed; const uint8_t *attr; const char *name; uint8_t *rec; struct hfsp_info *out; };
@@ -1403,7 +1443,7 @@ static int with_rec(struct hfsp_vol *v, struct packed *a, op_fn fn)
 {
     int e;
     if (!hfsp_attr_max(v, a->name)) return HFSP_E_UNSUPPORTED;
-    a->rec = v->ops->alloc(v->ctx, v->w->attr.node_size);
+    a->rec = v->ops->alloc(v->ctx, v->w->st.attr.blocks ? v->w->attr.node_size : ATTR_NODE);
     if (!a->rec) return HFSP_E_NOMEM;
     e = run(v, fn, a);
     v->ops->free(v->ctx, a->rec);
@@ -2261,6 +2301,7 @@ int hfsp_rw_end(struct hfsp_vol *v)
         if (!e) e = hi_log_commit(v);
         if (!e) e = hi_log_end(v);
     }
+    if (!v->plain) { hi_attr_close(v); v->attr_fork = w->st.attr; }     /* lu desormais par v->attr */
     w->rw = 0;
     return e;
 }

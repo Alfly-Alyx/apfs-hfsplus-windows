@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #define PACK_CHUNK 65536u
+#define PACK_MAX   (1ull << 40) /* contenu ; compresse, il tient toujours en moins de 4 Go : positions sur 32 bits */
 #define PACK_HEAD  16u          /* "fpmc", methode, taille du contenu : debut de l'attribut com.apple.decmpfs */
 /* Methode connue ? *inside : contenu dans l'attribut, sinon dans la branche de ressources. */
 int    pack_known(uint32_t method, int *inside);

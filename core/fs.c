@@ -535,6 +535,7 @@ static int map_read(struct fs_vol *v, const struct fs_map *m, uint64_t off, uint
         int e = map_at(v, m, off, &disk, &run);
         if (e) return e;
         if (run < n) n = (uint32_t)run;
+        if (n > 1u << 20) n = 1u << 20;
         if (disk == FS_HOLE) memset(b, 0, n);
         else if ((key = map_key(v, m, off, &unit)) != NULL) {        /* par secteurs entiers */
             uint32_t skip = (uint32_t)(off % XTS_SECTOR);
@@ -684,7 +685,7 @@ int fs_pack_open(struct fs_vol *v, const struct fs_info *i, struct fs_pack **out
     e = p->inside && p->out ? pack_attr(v, i, p->inside, PACK_INSIDE_MAX, &p->inside_len) : HFSP_E_NOMEM;
     if (e == HFSP_E_NOTFOUND) e = HFSP_E_CORRUPT;
     if (!e) e = pack_head(p->inside, p->inside_len, &p->method, &p->size);
-    if (!e && (!pack_known(p->method, &inside) || p->size != i->size || p->size >> 34)) e = HFSP_E_UNSUPPORTED;
+    if (!e && (!pack_known(p->method, &inside) || p->size != i->size || p->size > PACK_MAX)) e = HFSP_E_UNSUPPORTED;
     if (e) goto fail;
     p->chunks = (uint32_t)((p->size + PACK_CHUNK - 1) / PACK_CHUNK);
     if (inside) {
@@ -1363,7 +1364,7 @@ int fs_press_begin(struct fs_vol *v, const struct fs_info *i, struct fs_press **
     if (e) return e;
     if (i->kind != HFSP_FILE || i->compressed || i->alias || i->link || i->locked) return HFSP_E_INVAL;
     if (!i->size) return FS_NO_GAIN;
-    if (i->size > 0xf0000000u) return HFSP_E_UNSUPPORTED;                       /* positions sur 32 bits */
+    if (i->size > PACK_MAX) return HFSP_E_UNSUPPORTED;
     if (v->type == FS_APFS) {
         const uint8_t *d;
         uint64_t size, stream;
@@ -1374,7 +1375,7 @@ int fs_press_begin(struct fs_vol *v, const struct fs_info *i, struct fs_press **
     } else {
         struct hfsp_fork f;
         uint32_t room = hfsp_attr_max(&v->u.h, "com.apple.decmpfs");
-        if (room < 512) return HFSP_E_UNSUPPORTED;
+        if (room < PACK_HEAD) return HFSP_E_UNSUPPORTED;
         if (room < max) max = room;
         e = hfsp_part(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id, 0, &f);
         if (!e && f.size) return HFSP_E_UNSUPPORTED;
@@ -1408,9 +1409,11 @@ static int press_write(struct fs_vol *v, struct fs_press *p, uint64_t at, uint8_
     void *ctx = v->type == FS_APFS ? v->u.a.ctx : v->u.h.ctx;
     int e = HFSP_OK;
     if (at + len > p->limit - v->block_size) return FS_NO_GAIN;
+    if (at + len > 0xfffff000u) return HFSP_E_UNSUPPORTED;      /* positions sur 32 bits dans ce format */
     if (at + len > p->room) {
         uint64_t want = at + len + PRESS_STEP;
         if (want > p->limit - v->block_size) want = p->limit - v->block_size;
+        if (want > 0xfffff000u) want = 0xfffff000u / v->block_size * v->block_size;
         if (p->dst_on) { fs_map_free(v, &p->dst); p->dst_on = 0; }
         if (v->type == FS_APFS) {
             struct apfs_info a;
@@ -1435,6 +1438,7 @@ static int press_write(struct fs_vol *v, struct fs_press *p, uint64_t at, uint8_
         if (!e && (disk == FS_HOLE || !run)) e = HFSP_E_CORRUPT;
         if (e) break;
         if (run > len) run = len;
+        if (run > 1u << 20) run = 1u << 20;
         if ((key = map_key(v, &p->dst, at, &unit)) != NULL) xts_encrypt(key, unit, b, (uint32_t)run);
         e = ops->write(ctx, disk, b, (uint32_t)run);
         at += run; b += run; len -= (uint32_t)run;
@@ -1465,6 +1469,23 @@ static int press_add(struct fs_vol *v, struct fs_press *p, const uint8_t *b, uin
     return e;
 }
 
+/* Le debut ne gagne rien : quelques morceaux pris dans tout le fichier disent s'il faut continuer. */
+static int press_sample(struct fs_vol *v, struct fs_press *p)
+{
+    uint32_t k;
+    for (k = 0; k < 32; k++) {
+        uint64_t off = ((uint64_t)(p->chunks - 65) * k / 31 + 64) * PACK_CHUNK;
+        uint32_t len;
+        int e;
+        if (off + PACK_CHUNK > p->i.size) off -= PACK_CHUNK;
+        e = map_read(v, &p->src, off, p->in, PACK_CHUNK);
+        if (e) return e;
+        len = deflate_chunk(p->in, PACK_CHUNK, p->out, PACK_CHUNK, p->work);
+        if (len && len < PACK_CHUNK / 16 * 15) return HFSP_OK;
+    }
+    return FS_NO_GAIN;
+}
+
 int fs_press_step(struct fs_vol *v, struct fs_press *p, uint32_t chunks, int *done)
 {
     int e = HFSP_OK;
@@ -1487,7 +1508,7 @@ int fs_press_step(struct fs_vol *v, struct fs_press *p, uint32_t chunks, int *do
             uint8_t *b = p->tail + v->block_size;           /* libre : il y reste moins d'un bloc */
             if (pack_chunk(4, p->out, len, b, n, p->check) || memcmp(b, p->in, n)) return HFSP_E_CORRUPT;
         }
-        if (!e && p->next == 63 && p->at > 61ull * PACK_CHUNK) e = FS_NO_GAIN;       /* deja compresse, sans doute */
+        if (!e && p->next == 63 && p->chunks > 64 && p->at - (0x108 + 8ull * p->chunks) > 61ull * PACK_CHUNK) e = press_sample(v, p);
     }
     *done = !e && p->next == p->chunks;
     return e;
@@ -1538,7 +1559,7 @@ int fs_press_end(struct fs_vol *v, struct fs_press *p, struct fs_info *i)
     return e;
 }
 
-/* ---- dossiers dont les nouveaux fichiers sont a compresser ------------------- */
+/* ---- marque : dossier dont les nouveaux fichiers sont a compresser, ou fichier a compresser quand il sera ferme */
 
 static const char mark_name[] = "apfshfs.compress";
 
@@ -1548,7 +1569,7 @@ int fs_marked(struct fs_vol *v, const struct fs_info *i)
     uint8_t b[16];
     uint64_t size, stream;
     uint32_t len;
-    if (i->kind != HFSP_DIR || (v->type == FS_APFS && !i->vol)) return 0;
+    if ((i->kind != HFSP_DIR && i->kind != HFSP_FILE) || v->broken || v->shut || (v->type == FS_APFS && !i->vol)) return 0;
     return !(v->type == FS_APFS ? apfs_xattr(&v->u.a, vol_of(v, i), i->id, mark_name, &d, &size, &stream)
                                 : hfsp_xattr(&v->u.h, (uint32_t)i->id, mark_name, b, sizeof(b), &len));
 }
@@ -1557,7 +1578,7 @@ int fs_mark(struct fs_vol *v, const struct fs_info *i, int on)
 {
     int e = can_write(v, i);
     if (e) return e;
-    if (i->kind != HFSP_DIR) return HFSP_E_INVAL;
+    if (i->kind != HFSP_DIR && i->kind != HFSP_FILE) return HFSP_E_INVAL;
     if (!on == !fs_marked(v, i)) return HFSP_OK;
     e = v->type == FS_APFS ? apfs_mark(&v->u.a, vol_of(v, i), i->id, mark_name, on)
                            : hfsp_mark(&v->u.h, (uint32_t)i->parent, (uint32_t)i->id, mark_name, on);
@@ -1566,7 +1587,7 @@ int fs_mark(struct fs_vol *v, const struct fs_info *i, int on)
 }
 
 int fs_can_press(const struct fs_vol *v)
-{ return v->writable && !v->shut && !v->broken && (v->type == FS_APFS || hfsp_attr_max(&v->u.h, "com.apple.decmpfs") >= 512); }
+{ return v->writable && !v->shut && !v->broken && (v->type == FS_APFS || hfsp_attr_max(&v->u.h, "com.apple.decmpfs") >= PACK_HEAD); }
 
 int fs_own(struct fs_vol *v, struct fs_info *i, uint64_t from, uint64_t to)
 {
