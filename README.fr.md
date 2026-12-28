@@ -66,7 +66,8 @@ L'installateur inscrit aussi `apfshfs-disk.exe` pour le futur `defrag.com` commu
 puis, si VolFormat est absent ou plus ancien que la 1.1, lance `setup/volformat.ps1` : téléchargement de
 `VolFormat-setup.exe` d'une version fixe publiée sur GitHub, comparaison avec l'empreinte SHA-256 inscrite dans
 ce script (`$version`, `$attendu`), puis installation silencieuse. Les formats sont ajoutés à VolFormat seulement s'il est présent
-à la fin. Sans connexion, ou si l'empreinte ne correspond pas, le pilote est installé seul. La désinstallation laisse VolFormat en place.
+à la fin. Sans connexion, ou si l'empreinte ne correspond pas, le pilote est installé seul. La désinstallation laisse VolFormat en place,
+et le pilote disparaît au redémarrage suivant : d'ici là, l'installateur refuse de le réinstaller (code 5).
 Le pilote démarre avec Windows, mais pas en mode sans échec : en cas de panne au démarrage, y désinstaller le pilote.
 
 ## Journal

@@ -70,11 +70,15 @@ tar -xf "$Kit\abime.tgz" -C C:\essai; $deja = [IO.DriveInfo]::GetDrives().Name; 
 $abimes = @([IO.DriveInfo]::GetDrives().Name | Where-Object { $_ -notin $deja } | ForEach-Object { $_.Substring(0, 2) }); Voir 'deux volumes abimes' { $abimes.Count } 2
 foreach ($d in $abimes) { Chkdsk 'abime' 3 '(errors|anomalies)' $d; Chkdsk 'abime' 1 ', 0 remaining|reste 0' $d, '/f'; Chkdsk 'repare' 0 ' 0 (errors|anomalies)' $d }
 Disque 'abime' 'detach vdisk' | Out-Null
-Chkdsk 'volume NTFS de Windows, toujours verifie par Windows' 0 'NTFS' 'C:', '/scan'
+# Volume NTFS, toujours verifie par Windows : un petit, C: prend plus de cinq minutes.
+"create vdisk file=C:\essai\n.vhdx maximum=200 type=expandable", 'attach vdisk', 'create partition primary', 'assign letter=N', 'format fs=ntfs quick' | Set-Content C:\essai\n.txt -Encoding ascii; diskpart /s C:\essai\n.txt | Out-Null; Start-Sleep 1
+Chkdsk 'volume NTFS, toujours verifie par Windows' 0 'NTFS' 'N:', '/scan'; Disque 'n' 'detach vdisk' | Out-Null
 Note '== desinstallation'
 $prog = "$env:ProgramFiles\ApfsHfs"; $p = Start-Process "$prog\Desinstaller.exe" "/S _?=$prog" -PassThru -Wait; Voir 'desinstallation silencieuse' { $p.ExitCode } 0
 Voir 'nos formats et nos verificateurs retires' { "$(@(Get-ChildItem $formats -ErrorAction SilentlyContinue).Count) $(@(Get-ChildItem HKLM:\SOFTWARE\VolFormat\Checkers -ErrorAction SilentlyContinue).Count) $(@(Get-Item C:\Windows\System32\uapfs*.dll, C:\Windows\System32\uhfs*.dll -ErrorAction SilentlyContinue).Count)" } '0 0 0'
 Voir 'VolFormat reste, avec son module' { "$(Version) $(Test-Path "$vf\VolFormat.exe") $(Test-Path C:\Windows\System32\uraw.dll)" } "$voulue True True"
-Voir 'reinstallation' { Nous } '0 7'
+Note "   service : $((Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\apfshfsd -ErrorAction SilentlyContinue).DeleteFlag) ; au redemarrage : $((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PendingFileRenameOperations -match 'apfs|hfs' -join ' ')"
+Voir 'reinstallation sans redemarrage : refusee, rien n''est pose' { "$(Nous) $(Test-Path C:\Windows\System32\drivers\apfshfsd.sys)" } '5 0 False'
+Voir 'rien ne disparaitra sous son nom au redemarrage' { @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PendingFileRenameOperations -match 'apfshfsd\.sys|uapfs|uhfs|apfshfs-').Count } 0
 Note "FIN : $script:rate echec(s)"
 exit [Math]::Min($script:rate, 1)

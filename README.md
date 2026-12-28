@@ -65,7 +65,7 @@ The installer also registers `apfshfs-disk.exe` for the optional common `defrag.
 then, if VolFormat is missing or older than 1.1, runs `setup/volformat.ps1`: it downloads `VolFormat-setup.exe` of one fixed version published on
 GitHub, compares it with the SHA-256 written in the script (`$version`, `$attendu`), and installs it silently. The formats are
 added to VolFormat only if it is present at the end. Without a connection, or if the hash differs, the driver is installed
-alone. Uninstalling leaves VolFormat in place.
+alone. Uninstalling leaves VolFormat in place, and the driver disappears at the next restart: until then, the installer refuses to install it again (code 5).
 The driver starts with Windows, but not in safe mode: if startup fails, uninstall the driver there.
 
 ## Journal

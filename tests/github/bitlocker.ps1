@@ -94,7 +94,15 @@ $m = "Zz9-$([guid]::NewGuid())"; $mot = ConvertTo-SecureString $m -AsPlainText -
 foreach ($f in $types.Keys) {
     $d = $types[$f]; $u = $source[$d]
     Format-Volume -DriveLetter $d[0] -FileSystem $(if ($togo) { 'FAT32' } else { 'NTFS' }) -Confirm:$false | Out-Null
-    try { Enable-BitLocker -MountPoint $d -PasswordProtector -Password $mot -UsedSpaceOnly -EncryptionMethod XtsAes128 -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null } catch { Note "   $d : $($_.Exception.Message)"; continue }
+    if ($togo) {        # Enable-BitLocker ne sait pas demander le petit volume FAT32 de lecture de BitLocker To Go
+        $w = Get-CimInstance -Namespace root/CIMV2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$d'"
+        $codes = @((Invoke-CimMethod -InputObject $w -MethodName PrepareVolume -Arguments @{ DiscoveryVolumeType = 'FAT32'; ForceEncryptionType = [uint32]0 }).ReturnValue)
+        $codes += (Invoke-CimMethod -InputObject $w -MethodName ProtectKeyWithPassphrase -Arguments @{ FriendlyName = 'essai'; PassPhrase = $m }).ReturnValue
+        $codes += (Invoke-CimMethod -InputObject $w -MethodName Encrypt -Arguments @{ EncryptionMethod = [uint32]6; EncryptionFlags = [uint32]1 }).ReturnValue
+        Note "   $d BitLocker To Go : $(($codes | ForEach-Object { '{0:X8}' -f $_ }) -join ' ')"; if ($codes | Where-Object { $_ }) { continue }
+    } else {
+        try { Enable-BitLocker -MountPoint $d -PasswordProtector -Password $mot -UsedSpaceOnly -EncryptionMethod XtsAes128 -ErrorAction Stop -WarningAction SilentlyContinue | Out-Null } catch { Note "   $d : $($_.Exception.Message)"; continue }
+    }
     for ($i = 0; $i -lt 60 -and (Get-BitLockerVolume $d).VolumeStatus -ne 'FullyEncrypted'; $i++) { Start-Sleep 1 }
     Note "   $d $((Get-BitLockerVolume $d).VolumeStatus) $((Get-BitLockerVolume $d).EncryptionPercentage) %"; $vrais++
     Voir "$d, marque de BitLocker sur le disque" { [Brut]::Marque($d) } $(if ($togo) { 'MSWIN4.1' } else { '-FVE-FS-' })

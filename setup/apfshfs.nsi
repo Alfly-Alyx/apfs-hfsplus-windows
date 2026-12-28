@@ -23,15 +23,36 @@ Unicode true
     WriteRegStr HKLM "${CHKDSK}\${FORMAT}" "OptimizeTrim" "%1 /L"
 !macroend
 
-; Remplace un fichier de System32 (redirection desactivee) ; s'il est en service, au redemarrage.
+; Retire un fichier. En service, il est renomme, et c'est ce nom qui disparait au redemarrage : un fichier remis entre-temps a sa place reste.
+!macro RETIRER DOSSIER FICHIER
+    ClearErrors
+    Delete "${DOSSIER}\${FICHIER}"
+    ${If} ${Errors}
+        GetTempFileName $R0 "${DOSSIER}"
+        Delete $R0
+        ClearErrors
+        Rename "${DOSSIER}\${FICHIER}" $R0
+        ${If} ${Errors}
+            StrCpy $R0 "${DOSSIER}\${FICHIER}"
+        ${EndIf}
+        Delete /REBOOTOK $R0
+    ${EndIf}
+!macroend
+
+; Remplace un fichier (redirection de System32 desactivee). Celui qui est en service sert jusqu'au redemarrage.
 !macro REMPLACER DOSSIER FICHIER
     ClearErrors
     SetOverwrite try
     File "/oname=${DOSSIER}\${FICHIER}" "${ENTREE}\${FICHIER}"
     ${If} ${Errors}
-        File "/oname=${DOSSIER}\${FICHIER}.new" "${ENTREE}\${FICHIER}"
-        Delete /REBOOTOK "${DOSSIER}\${FICHIER}"
-        Rename /REBOOTOK "${DOSSIER}\${FICHIER}.new" "${DOSSIER}\${FICHIER}"
+        !insertmacro RETIRER "${DOSSIER}" "${FICHIER}"
+        ClearErrors
+        File "/oname=${DOSSIER}\${FICHIER}" "${ENTREE}\${FICHIER}"
+        ${If} ${Errors}
+            File "/oname=${DOSSIER}\${FICHIER}.new" "${ENTREE}\${FICHIER}"
+            Rename /REBOOTOK "${DOSSIER}\${FICHIER}.new" "${DOSSIER}\${FICHIER}"
+        ${EndIf}
+        SetRebootFlag true
         DetailPrint "$(NeedRestart)"
     ${EndIf}
     SetOverwrite on
@@ -61,6 +82,8 @@ LangString NeedRestart ${LANG_ENGLISH} "The new driver will be used after a rest
 LangString NeedRestart ${LANG_FRENCH} "Le nouveau pilote sera utilisé après un redémarrage."
 LangString NoService ${LANG_ENGLISH} "The driver service could not be created (error $0)."
 LangString NoService ${LANG_FRENCH} "Le service du pilote n'a pas pu être créé (erreur $0)."
+LangString RestartFirst ${LANG_ENGLISH} "The driver was uninstalled, and Windows removes it at the next restart. Restart the computer, then install it again."
+LangString RestartFirst ${LANG_FRENCH} "Le pilote a été désinstallé, et Windows le retire au prochain redémarrage. Redémarrez l'ordinateur, puis installez-le de nouveau."
 LangString NoTestSign ${LANG_ENGLISH} "Windows refused the driver: test signing is not enabled on this machine."
 LangString NoTestSign ${LANG_FRENCH} "Windows a refusé le pilote : la signature de test n'est pas autorisée sur cette machine."
 LangString NoStart ${LANG_ENGLISH} "The driver did not start (error $0)."
@@ -84,6 +107,13 @@ Function .onInit
         MessageBox MB_ICONSTOP "$(NeedX64)" /SD IDOK
         SetErrorLevel 2
         Abort
+    ${EndIf}
+    ; Service encore en memoire, deja marque pour disparaitre : une installation faite maintenant disparaitrait avec lui.
+    ReadRegDWORD $0 HKLM "SYSTEM\CurrentControlSet\Services\apfshfsd" "DeleteFlag"
+    ${If} $0 == 1
+        MessageBox MB_ICONEXCLAMATION "$(RestartFirst)" /SD IDOK
+        SetErrorLevel 5
+        Quit
     ${EndIf}
     SetRegView 64
     SetShellVarContext all
@@ -209,15 +239,15 @@ Section "Uninstall"
     Pop $0
     nsExec::ExecToLog '"$SYSDIR\sc.exe" delete apfshfsd'
     Pop $0
-    Delete /REBOOTOK "$SYSDIR\drivers\apfshfsd.sys"
-    Delete /REBOOTOK "$SYSDIR\uapfs.dll"
-    Delete /REBOOTOK "$SYSDIR\uhfs+.dll"
-    Delete /REBOOTOK "$SYSDIR\uhfs.dll"
-    Delete /REBOOTOK "$SYSDIR\uapfscrypt.dll"
+    !insertmacro RETIRER "$SYSDIR\drivers" "apfshfsd.sys"
+    !insertmacro RETIRER "$SYSDIR" "uapfs.dll"
+    !insertmacro RETIRER "$SYSDIR" "uhfs+.dll"
+    !insertmacro RETIRER "$SYSDIR" "uhfs.dll"
+    !insertmacro RETIRER "$SYSDIR" "uapfscrypt.dll"
     ${EnableX64FSRedirection}
     DeleteRegKey HKLM "${CLIC}"
     DeleteRegKey HKLM "${MENU}"
-    Delete /REBOOTOK "$INSTDIR\apfshfs-menu.dll"
+    !insertmacro RETIRER "$INSTDIR" "apfshfs-menu.dll"
     DeleteRegKey HKLM "${JOURNAL}"
     DeleteRegKey HKLM "${CHKDSK}\APFS"
     DeleteRegKey HKLM "${CHKDSK}\HFS+"
@@ -225,7 +255,7 @@ Section "Uninstall"
     DeleteRegKey /ifempty HKLM "${CHKDSK}"
     DeleteRegKey /ifempty HKLM "Software\VolFormat\FileSystems"
     DeleteRegKey /ifempty HKLM "Software\VolFormat"
-    Delete /REBOOTOK "$INSTDIR\apfshfs-format.dll"
+    !insertmacro RETIRER "$INSTDIR" "apfshfs-format.dll"
     Delete "$INSTDIR\enregistrer.cmd"
     Delete "$INSTDIR\volformat.ps1"
     Delete "$INSTDIR\optimisation.ps1"
