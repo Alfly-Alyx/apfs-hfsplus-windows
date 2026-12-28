@@ -3,6 +3,7 @@
 param([string]$Kit)
 . "$Kit\commun.ps1"
 . "$Kit\fenetres.ps1"
+trap { Voir "erreur du script : $_" { $false }; continue }
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class Fmt {
@@ -44,9 +45,9 @@ public static class Brut {
 '@
 . Installer
 $dll = "$env:ProgramFiles\ApfsHfs\apfshfs-format.dll"
-function Parts($n, $lettres, $mo) {     # un disque, une partition de $mo Mo par lettre
+function Parts($n, $lettres, $mo) {     # un disque, une partition de $mo Mo par lettre ; U: plus petite, car APFS se sert de son dernier bloc, que BitLocker garde pour lui dans P:
     $c = @("create vdisk file=C:\essai\$n.vhdx maximum=$($mo * $lettres.Count + 20) type=expandable", 'attach vdisk')
-    foreach ($l in $lettres) { $c += "create partition primary size=$mo"; $c += "assign letter=$l" }
+    foreach ($l in $lettres) { $c += "create partition primary size=$(if ($l -eq 'U') { $mo - 1 } else { $mo })"; $c += "assign letter=$l" }
     $c | Set-Content C:\essai\d.txt -Encoding ascii; diskpart /s C:\essai\d.txt | Out-Null; Start-Sleep 1
 }
 function Remplir($d) {
@@ -77,8 +78,8 @@ Note '== vrai BitLocker'
 $r = Install-WindowsFeature BitLocker -IncludeAllSubFeature -IncludeManagementTools; Note "   $($r.ExitCode) ; redemarrage : $($r.RestartNeeded)"
 Note "   fvevol : $(sc.exe query fvevol | Out-String | ForEach-Object { $_ -replace '\s+', ' ' })"
 Start-Service BDESVC -ErrorAction SilentlyContinue; Note "   BDESVC : $((Get-Service BDESVC -ErrorAction SilentlyContinue).Status)"
-Parts 'v' @('P', 'Q', 'R') 200; Parts 's' @('U', 'V', 'W') 200
-$m = "Zz9-$([guid]::NewGuid())"; $mot = ConvertTo-SecureString $m -AsPlainText -Force; $source = @{ 'P:' = 'U:'; 'Q:' = 'V:'; 'R:' = 'W:' }; $vrais = 0; $entiers = @{}; $sains = @{}
+$mo = 128; Parts 'v' @('P', 'Q', 'R') $mo; Parts 's' @('U', 'V', 'W') $mo
+$m = "Zz9-$([guid]::NewGuid())"; $mot = ConvertTo-SecureString $m -AsPlainText -Force; $source = @{ 'P:' = 'U:'; 'Q:' = 'V:'; 'R:' = 'W:' }; $vrais = 0; $h = @{}; $entiers = @{}; $sains = @{}
 foreach ($f in $types.Keys) {
     $d = $types[$f]; $u = $source[$d]
     Format-Volume -DriveLetter $d[0] -FileSystem NTFS -Confirm:$false | Out-Null
@@ -90,11 +91,11 @@ foreach ($f in $types.Keys) {
     Voir "vider $u" { Write-VolumeCache $u[0] } ''
     # Un bloc tombe dans une zone de BitLocker est perdu : ecrire encore deplace les structures d'APFS, et l'on recommence.
     for ($k = 0; $k -lt 8; $k++) {
-        $c = [Brut]::Copier($u, $d); Note "   copie vers $d (refuses, differents, places) : $c"; $entiers[$d] = $c -match '^0 (0|1 209711104)$'; $sains[$d] = $c -eq '0 0'
+        $c = [Brut]::Copier($u, $d); Note "   copie vers $d (refuses, differents, places) : $c"; $entiers[$d] = $c -eq '0 0' -or ($f -ne 'APFS' -and $c -eq "0 1 $(1MB * $mo - 4096)"); $sains[$d] = $c -eq '0 0'
         if ($entiers[$d] -or $f -ne 'APFS') { break }
         1..(3 + $k) | ForEach-Object { [IO.File]::WriteAllBytes("$u\plus$_.bin", (Octets (90000 * $_) $_)) }; Write-VolumeCache $u[0]
     }
-    # Le dernier bloc du volume est aussi a BitLocker : HFS et HFS+ y ont la copie de leur en-tete.
+    # Le dernier bloc du volume est aussi a BitLocker : HFS et HFS+ n'y ont que la copie de leur en-tete.
     Voir "$f : copie possible" { $entiers[$d] }
 }
 if ($vrais -eq 3) {
