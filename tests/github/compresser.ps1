@@ -89,8 +89,9 @@ function Rebrancher($n, $lettre, $fs) { Disque $n 'detach vdisk' | Out-Null; Sta
 function Sain($lettre) { for ($t = 0; $t -lt 8; $t++) { Lancer "$Kit\apfshfs-disk.exe" "${lettre}: /C" | Out-Null; if ($script:sortie -notmatch 'in use by a program') { break }; Start-Sleep 2 }; $script:code }
 function Compact($quoi) { $o = (compact.exe @quoi 2>&1 | Out-String) -replace "`0", '' -replace '\s+', ' '; $script:cc = $LASTEXITCODE; Note "   compact $quoi : code $script:cc : $($o.Substring([Math]::Max(0, $o.Length - 260)))"; $script:co = $o }
 
+$sans = Get-Content "$Kit\sans.txt" -ErrorAction SilentlyContinue        # SANS="formats reparation" dans lancer.sh : parties deja reussies
 $n = 0
-foreach ($fs in 'APFS', 'HFS+', 'APFSCRYPT') {
+foreach ($fs in $(if ("$sans" -match 'formats') { @() } else { 'APFS', 'HFS+', 'APFSCRYPT' })) {
     $n++; $v = "v$n"; $p = 'PQR'[$n - 1]; $r = "${p}:"; Note "== $fs"
     Nouveau $v $p 600; Voir 'formate' { Formate $p $fs } 0
     Voir 'le volume dit savoir compresser' { [Pr]::Peut("$r\") }
@@ -101,7 +102,7 @@ foreach ($fs in 'APFS', 'HFS+', 'APFSCRYPT') {
     $libre = (Get-PSDrive $p).Free
     Note '-- compact'
     Compact @('/c', '/i', "/s:$r\d", '*'); Voir 'compact /c' { $script:cc } 0
-    Voir 'compact annonce un gain' { $script:co -match '([\d.,]+) to 1' -and [double]($Matches[1] -replace ',', '.') -gt 2 }
+    Voir 'compact annonce un gain' { $script:co -match 'ratio is ([\d.,]+) to 1' -and [double]($Matches[1] -replace ',', '.') -gt 2 }
     foreach ($f in $h.Keys | Sort-Object) { $l = (Get-Item -LiteralPath $f).Length; Note "   $f : $l octets, $([Pr]::Place($f)) sur le disque, compresse $([Pr]::Dit($f))" }
     Voir 'tous marques' { @($h.Keys | Where-Object { -not [Pr]::Dit($_) }).Count } 0
     Voir 'compresses pour de vrai' { @($h.Keys | Where-Object { $_ -match 'cinq|64k|300k|accent|3m|grand' -and -not [Pr]::Est($_) }).Count } 0
@@ -163,20 +164,30 @@ foreach ($fs in 'APFS', 'HFS+', 'APFSCRYPT') {
 }
 
 Note '== Explorateur'
-Get-Process explorer -ErrorAction SilentlyContinue | Out-Null
-[IO.File]::WriteAllBytes('P:\case.log', [Pr]::Texte(500000, 11)); $x = Hache 'P:\case.log'
+if ("$sans" -match 'formats') { Nouveau 'v1' 'P' 600; Formate 'P' 'APFS' | Out-Null }
+Add-Type 'using System; using System.Runtime.InteropServices; public static class Clic { [DllImport("user32")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l); public static bool Sur(int h) { return PostMessage((IntPtr)h, 0xF5, IntPtr.Zero, IntPtr.Zero); } public static int Cochee(int h) { return (int)SendMessage((IntPtr)h, 0xF0, IntPtr.Zero, IntPtr.Zero); } }'
 $sh = New-Object -ComObject Shell.Application
-function Trouver($h, $nom, $s = 8) { for ($i = 0; $i -lt 4 * $s; $i++) { try { $w = [Windows.Automation.AutomationElement]::FromHandle($h); $e = @($w.FindAll('Descendants', $tout) | Where-Object { $_.Current.Name -match $nom }) | Select-Object -First 1; if ($e) { return $e } } catch {}; Start-Sleep -Milliseconds 250 } }
-function Appuyer($e) { $e.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
-$sh.Namespace('P:\').ParseName('case.log').InvokeVerb('properties'); $f1 = Fenetre; Start-Sleep 1; Note "   $(Dire $f1)"
-$e = Trouver $f1 '^Advanced'; Voir 'bouton Avance' { [bool]$e }
-if ($e) {
-    [Ecran]::SetForegroundWindow($f1) | Out-Null; Start-Sleep 1; [Windows.Forms.SendKeys]::SendWait('%d'); Start-Sleep 2; $f2 = Fenetre; Note "   $(Dire $f2)"; Photo 'avance'
-    $c = Trouver $f2 '^Compress contents'; Voir 'case Compresser presente et active' { $c.Current.IsEnabled }
-    $c.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle(); Photo 'cochee'
-    Appuyer (Trouver $f2 '^OK$'); Start-Sleep 1; Appuyer (Trouver $f1 '^OK$'); Start-Sleep 3; Photo 'apres'
-    Voir 'fichier compresse par l''Explorateur' { "$([Pr]::Est('P:\case.log')) $((Hache 'P:\case.log') -eq $x)" } 'True True'
+function Trouver($h, $nom, $s = 8) { for ($i = 0; $i -lt 4 * $s; $i++) { try { $w = [Windows.Automation.AutomationElement]::FromHandle($h); $e = @($w.FindAll('Descendants', $tout) | Where-Object { $_.Current.Name -match $nom -and $_.Current.ClassName -eq 'Button' -and $_.Current.NativeWindowHandle }) | Select-Object -First 1; if ($e) { return $e } } catch {}; Start-Sleep -Milliseconds 250 } }
+function Cliquer($e) { [Clic]::Sur($e.Current.NativeWindowHandle) | Out-Null; Start-Sleep 1 }
+# Par les proprietes du fichier ou du dossier, comme une personne : Avance, la case, OK, OK. Rend l'etat de la case avant.
+function Cocher($nom, $photo) {
+    $sh.Namespace('P:\').ParseName($nom).InvokeVerb('properties'); $f1 = Fenetre; Start-Sleep 1; Cliquer (Trouver $f1 '^Advanced')
+    $f2 = Fenetre; Note "   $(Dire $f2)"; $c = Trouver $f2 '^Compress contents'; $etat = [Clic]::Cochee($c.Current.NativeWindowHandle)
+    if (-not $c.Current.IsEnabled) { return 'grisee' }
+    Cliquer $c; if ($photo) { Photo $photo }; Cliquer (Trouver $f2 '^OK$'); Cliquer (Trouver $f1 '^OK$')
+    $f3 = [Ecran]::Fenetre(); if ($f3 -ne 0) { Note "   $(Dire $f3)"; if ($photo) { Photo "$photo-2" }; Cliquer (Trouver $f3 '^OK$') }      # pour un dossier : tout son contenu, reponse proposee
+    for ($i = 0; $i -lt 60 -and [Ecran]::Fenetre() -ne 0; $i++) { Start-Sleep -Milliseconds 500 }; Start-Sleep 1; $etat
 }
+New-Item -ItemType Directory 'P:\dossier' -ErrorAction SilentlyContinue | Out-Null; $x = @{}
+foreach ($f in 'P:\case.log', 'P:\dossier\un.log', 'P:\dossier\deux.log') { [IO.File]::WriteAllBytes($f, [Pr]::Texte(500000, $f.Length)); $x[$f] = Hache $f }
+function Etat($nom) { "$([Pr]::Est($nom)) $((Hache $nom) -eq $x[$nom])" }
+Voir 'case vide, active, puis cochee' { Cocher 'case.log' 'case' } 0
+Voir 'fichier compresse par l''Explorateur' { Etat 'P:\case.log' } 'True True'
+Voir 'case trouvee cochee, puis videe' { Cocher 'case.log' } 1
+Voir 'fichier decompresse par l''Explorateur' { "$([Pr]::Dit('P:\case.log')) $((Hache 'P:\case.log') -eq $x['P:\case.log'])" } 'False True'
+Voir 'dossier : case vide, puis cochee' { Cocher 'dossier' 'dossier' } 0
+Voir 'dossier marque et contenu compresse' { "$([Pr]::Dit('P:\dossier')) $(Etat 'P:\dossier\un.log') $(Etat 'P:\dossier\deux.log')" } 'True True True True True'
+Photo 'apres'; Voir 'volume sain' { Sain 'P' } 0
 
 Note '== HFS simple'
 Nouveau 'v9' 'S' 60; Voir 'formate' { Formate 'S' 'HFS' } 0
@@ -184,6 +195,7 @@ Voir 'ne dit pas savoir compresser' { [Pr]::Peut('S:\') } 'False'
 [IO.File]::WriteAllBytes('S:\a.log', [Pr]::Texte(50000, 1)); Compact @('/c', 'S:\a.log'); Voir 'refus' { [Pr]::Mettre('S:\a.log', 1) } 'erreur 1'
 Disque 'v9' 'detach vdisk' | Out-Null
 
+if ("$sans" -notmatch 'reparation') {
 Note '== reparation de fichiers compresses abimes'
 Add-Type @'
 using System.IO;
@@ -207,6 +219,7 @@ foreach ($x in $neufs) {
     $f = "$r\$($prevus[0][0])"; $a = [IO.File]::ReadAllBytes($f); [IO.File]::AppendAllText($f, 'suite'); Voir 'un fichier repare s ecrit' { [Pr]::Egal($f, $a + [Text.Encoding]::ASCII.GetBytes('suite')) } 'egal'
 }
 Disque 'presse' 'detach vdisk' | Out-Null
+}
 
 Note '== disques pour macOS'
 foreach ($i in 1, 2) {      # petits : le journal doit rester court
