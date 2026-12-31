@@ -5,8 +5,10 @@
  */
 #include <windows.h>
 #include <winioctl.h>
+#include <stdio.h>
 #include "verifier.h"
 #include "bitlocker.h"
+#include "motdepasse.h"
 #include "textes.h"
 #include "../core/hfsp_check.h"
 #include "../core/apfs_check.h"
@@ -221,6 +223,31 @@ static void GiveBack(const wchar_t *Device, KEYRING *Ring, DWORD Count)
     CloseHandle(h);
 }
 
+/* Volume chiffre trop abime pour etre monte, donc pour etre deverrouille : le mot de passe est demande ici. Sans personne devant
+ * l'ecran, rien n'est demande et le volume reste verrouille. */
+static DWORD AskKeys(DISK *d, const wchar_t *Device, KEYRING *Ring)
+{
+    struct apfs_ct *c;
+    WCHAR Name[80];
+    PASSWORD p;
+    DWORD Session = 0, Keys = 0, Error = 0, i;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &Session) || !Session) return 0;
+    c = apfs_check_open(&Ops, d, d->Size);
+    if (!c) return 0;
+    _snwprintf(Name, ARRAYSIZE(Name), Device[5] == L':' ? L"%ls (%.2ls)" : L"%ls", T(L"Volume chiffré", L"Encrypted volume"), Device + 4);
+    Name[ARRAYSIZE(Name) - 1] = 0;
+    while (!Keys && !AskPassword(GetConsoleWindow(), T(L"Réparer un volume chiffré", L"Repair an encrypted volume"),
+                                 T(L"Ce volume est trop abîmé pour être déverrouillé normalement. Saisissez son mot de passe, ou sa clé de secours, pour le vérifier.",
+                                   L"This volume is too damaged to be unlocked the usual way. Enter its password, or its recovery key, to check it."), Name, Error, &p)) {
+        for (i = 0; i < c->nfs && Keys < KEYS; i++)
+            if (p.Length && !apfs_find_key(c, &c->fs[i], p.Text, p.Length, Ring->Key[Keys].Key)) CopyMemory(Ring->Key[Keys++].Volume, c->fs[i].uuid, 16);
+        SecureZeroMemory(&p, sizeof(p));
+        Error = ERROR_LOGON_FAILURE;
+    }
+    apfs_check_close(c);
+    return Keys;
+}
+
 /* Les arbres sont sains : contenu des fichiers compresses. */
 static int Packed(const struct hfsp_ops *Access, void *a, uint64_t Size, const KEYRING *Ring, DWORD Keys, DWORD Sector, BOOL Fix, void (*Say)(void *, const char *),
                   void *Context, VERIFY_RESULT *Result)
@@ -353,6 +380,8 @@ int VerifyVolume(const wchar_t *Device, int Kinds, BOOL Fix, BOOL Force, void (*
         if (!Ring) { d.Error = GetLastError(); goto out; }
         (void)VirtualLock(Ring, sizeof(*Ring));             /* hors du fichier d'echange */
         Keys = TakeKeys(d.Handle, Ring);
+        if (!Keys && Kind == VERIFY_APFS) Keys = AskKeys(&d, Device, Ring);
+        d.Error = 0;
     }
     if (!Lock(d.Handle)) {
         if (Fix && Force && DeviceIoControl(d.Handle, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &n, NULL)) {

@@ -39,6 +39,11 @@ int main(int a, char **v)
             for (j = 0; j < c.nfs; j++)
                 if (!apfs_find_key(&c, &c.fs[j], (const uint8_t *)getenv("CLE"), (uint32_t)strlen(getenv("CLE")), ring[r.nkeys].key)) memcpy(ring[r.nkeys++].volume, c.fs[j].uuid, 16);
             apfs_unmount(&c);
+        } else {
+            struct apfs_ct *o = apfs_check_open(&ops, 0, sz);        /* trop abime pour etre monte : comme l'utilitaire */
+            for (j = 0; o && j < o->nfs; j++)
+                if (!apfs_find_key(o, &o->fs[j], (const uint8_t *)getenv("CLE"), (uint32_t)strlen(getenv("CLE")), ring[r.nkeys].key)) memcpy(ring[r.nkeys++].volume, o->fs[j].uuid, 16);
+            apfs_check_close(o);
         }
         keys = ring; nkeys = r.nkeys; printf("  %u cles\n", nkeys);
         if (getenv("FAUSSE")) for (j = 0; j < nkeys; j++) ring[j].key[3] ^= 1;

@@ -2318,3 +2318,31 @@ int apfs_check(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, struct
     free(keys); free(found_key);
     return e;
 }
+
+struct apfs_ct *apfs_check_open(const struct hfsp_ops *ops, void *ctx, uint64_t part_size)
+{
+    struct ck *k = calloc(1, sizeof(*k));
+    struct apfs_check quiet = { 0 };
+    uint32_t i;
+    int kind;
+    if (!k) return NULL;
+    if (recognize(ops, ctx, part_size, &kind) || kind != KIND_APFS) goto none;
+    if (apfs_mount(&k->c, ops, ctx, part_size) != HFSP_E_CORRUPT) { apfs_unmount(&k->c); goto none; }
+    memset(k, 0, sizeof(*k));
+    k->r = &quiet;
+    if (apfs_mount_below(&k->c, ops, ctx, part_size, ~0ull, rescue)) goto none;
+    k->r = NULL;                /* il ne sert qu'a la recherche, faite */
+    for (i = 0; i < k->c.nfs; i++) if (k->c.fs[i].err == HFSP_E_LOCKED) return &k->c;
+    ck_close(k);
+none:
+    free(k);
+    return NULL;
+}
+
+void apfs_check_close(struct apfs_ct *c)
+{
+    struct ck *k = (struct ck *)(void *)c;      /* comme dans rescue */
+    if (!k) return;
+    ck_close(k);
+    free(k);
+}

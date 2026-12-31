@@ -27,4 +27,9 @@ struct apfs_check {
  * HFSP_E_CORRUPT : aucun point de controle utilisable, rien n'a ete ecrit.
  * La reparation passe par les points de controle : une coupure laisse l'etat precedent entier. */
 int apfs_check(const struct hfsp_ops *ops, void *ctx, uint64_t part_size, struct apfs_check *r);
+
+/* Conteneur trop abime pour etre monte : ses volumes chiffres, retrouves comme le ferait la reparation, pour y essayer un mot de passe
+ * (apfs_find_key). NULL : il se monte normalement, il n'y a rien a trouver, ou il est illisible. Ne lit que. */
+struct apfs_ct *apfs_check_open(const struct hfsp_ops *ops, void *ctx, uint64_t part_size);
+void apfs_check_close(struct apfs_ct *c);
 #endif
