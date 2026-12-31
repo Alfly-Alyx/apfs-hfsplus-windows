@@ -486,7 +486,7 @@ int main(int c, char **v)
         f = fopen(v[1], "r+b"); fwrite(disk, 1, size, f); fclose(f);
         return e != 0;
     }
-    plain = vol.type == FS_HFSP && vol.u.h.plain; nobj = 1; m[0].used = 1; m[0].dir = 1; m[0].cnid = 2;
+    plain = vol.type == FS_HFSP && vol.u.h.plain; nobj = 1; m[0].used = 1; m[0].dir = 1; m[0].cnid = 2; m[0].mark = vol.root.marked;
     if (getenv("MORCEAUX")) { logging = 0; crumble(atoi(getenv("MORCEAUX"))); memcpy(base0, disk, size); }
     logging = cuts > 0; snap();
     if (getenv("MORCEAUX") && !presser) reunite();
