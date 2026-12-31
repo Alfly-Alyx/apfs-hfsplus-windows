@@ -42,6 +42,7 @@ public static class Conv {
     }
 }
 '@
+[Cle]::Droit()
 . Installer
 $dll = "$env:ProgramFiles\ApfsHfs\apfshfs-format.dll"; $m = "Zz9-$([guid]::NewGuid())"
 @('create vdisk file=C:\essai\p.vhdx maximum=1220 type=expandable', 'attach vdisk', 'create partition primary size=1200', 'assign letter=P') | Set-Content C:\essai\d.txt -Encoding ascii
@@ -150,8 +151,8 @@ if (Test-Path "$Kit\deux.tgz") {      # deux.vhdx : volumes x et Secret, en clai
     Voir 'chiffrer x a cote' { Un 'x' 'un-autre' } 0; Voir 'x fini' { Finir }
     Voir 'mot de passe de Secret' { [Cle]::Ouvrir('R:\Secret', $mdp) } 'fait'; Voir 'contenu des deux' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
     Brancher; Voir 'verrouilles tous les deux' { "$(Lister 'R:\Secret') $(Lister 'R:\x')" } 'erreur 6002 erreur 6002'
-    Voir 'le mot de passe de l''un n''ouvre pas l''autre' { [Cle]::Ouvrir('R:\x', $mdp) -ne 'fait' }
-    Voir 'chacun le sien' { "$([Cle]::Ouvrir('R:\x', 'un-autre')) $([Cle]::Ouvrir('R:\Secret', $mdp))" } 'fait fait'
+    Voir 'un mot de passe n''ouvre que son volume' { "$([Cle]::Ouvrir('R:\', $mdp)) $((Lister 'R:\Secret') -match '^\d+$') $(Lister 'R:\x')" } 'fait True erreur 6002'
+    Voir 'puis l''autre' { [Cle]::Ouvrir('R:\', 'un-autre') } 'fait'
     Voir 'contenu relu' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"; Voir 'plus rien a chiffrer' { Clics 'R:' } 'Lock'
     Lancer "$Kit\apfshfs-disk.exe" 'R: /C'; Voir 'sain' { $script:code } 0; Disque deux 'detach vdisk' | Out-Null
 }

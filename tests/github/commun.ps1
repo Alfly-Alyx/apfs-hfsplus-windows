@@ -34,7 +34,7 @@ public static class Cle {
     [DllImport("advapi32", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValue(string s, string n, out long l);
     [DllImport("advapi32", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr t, bool non, byte[] p, int l, IntPtr a, IntPtr b);
     /* Le droit que le driver exige pour rendre les cles : le compte administrateur l'a, encore faut-il l'activer. */
-    static void Droit() {
+    public static void Droit() {
         IntPtr t; long l; var p = new byte[16]; p[0] = 1; p[12] = 2;
         if (!OpenProcessToken(GetCurrentProcess(), 0x20, out t) || !LookupPrivilegeValue(null, "SeManageVolumePrivilege", out l)) return;
         BitConverter.GetBytes(l).CopyTo(p, 4); AdjustTokenPrivileges(t, false, p, 0, IntPtr.Zero, IntPtr.Zero);
