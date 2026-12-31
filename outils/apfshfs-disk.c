@@ -370,10 +370,10 @@ static int Automatic(void)
 
 static BOOL Encrypting(const wchar_t *Root, HFSP_PROGRESS *p)
 {
-    wchar_t Path[16];
+    wchar_t Path[MAX_PATH + 24];
     DWORD n, rc = 0;
     HANDLE h;
-    swprintf(Path, 16, L"%ls\\", Root);
+    swprintf(Path, ARRAYSIZE(Path), L"%ls\\", Root);
     h = CreateFileW(Path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     if (!DeviceIoControl(h, FSCTL_HFSP_ENCRYPTING, NULL, 0, p, sizeof(*p), &n, NULL)) rc = GetLastError();

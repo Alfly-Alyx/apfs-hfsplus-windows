@@ -131,7 +131,7 @@ Get-Process apfshfs-disk -ErrorAction SilentlyContinue | Stop-Process
 Voir 'verrouiller' { for ($i = 0; $i -lt 10; $i++) { $r = [Cle]::Fermer('M:'); if ($r -ne 'erreur 5') { break }; Start-Sleep -Milliseconds 300 }; $r } 'fait'
 Voir 'mot de passe tape dans la fenetre' { [Cle]::Ouvrir('M:\', $mdp) } 'fait'; Voir 'contenu relu' { (Faux) -replace '^\d+ ' } 0; Disque 'm' 'detach vdisk' | Out-Null
 
-if (Test-Path "$Kit\deux.tgz") {      # deux.vhdx : volumes x et Secret, en clair ; deux.txt : leur contenu
+if (Test-Path "$Kit\deux.tgz") {      # deux.vhdx : volumes x et Dossier secret, en clair ; deux.txt : leur contenu
     Note '== disque a deux volumes'
     tar -xf "$Kit\deux.tgz" -C C:\essai; $n = @(Get-Content C:\essai\deux.txt -Encoding UTF8).Count
     Disque deux 'attach vdisk', 'rescan', 'select partition 2', 'assign letter=R noerr' | Out-Null; Disque deux 'select partition 1', 'assign letter=R noerr' | Out-Null; Start-Sleep 2
@@ -141,17 +141,17 @@ if (Test-Path "$Kit\deux.tgz") {      # deux.vhdx : volumes x et Secret, en clai
     Voir 'demande sans volume refusee' { [Conv]::Lancer('R:', 'x') -ne 0 }
     Voir 'entree du clic droit' { Clics 'R:' } 'Encrypt...'
     function Un($nom, $mot) {
-        $p = Start-Process "$Kit\apfshfs-disk.exe" "R:\$nom /ENCRYPT" -PassThru -NoNewWindow -RedirectStandardOutput C:\essai\s.txt; $null = $p.Handle; Note "   $(Saisir $mot), $(Saisir $mot)"
+        $p = Start-Process "$Kit\apfshfs-disk.exe" "`"R:\$nom`" /ENCRYPT" -PassThru -NoNewWindow -RedirectStandardOutput C:\essai\s.txt; $null = $p.Handle; Note "   $(Saisir $mot), $(Saisir $mot)"
         if (-not $p.WaitForExit(60000)) { Photo 'bloque'; $p.Kill(); return 'trop long' }; Note "   $((Get-Content C:\essai\s.txt -Raw) -replace "`0", '' -replace '\s+', ' ')"; $p.ExitCode
     }
     function Finir { for ($k = 0; $k -lt 90 -and [Conv]::Etat('R:') -notmatch '^0 '; $k++) { Start-Sleep 1 }; [Conv]::Etat('R:') -match '^0 ' }
     function Brancher { Disque deux 'detach vdisk' | Out-Null; Start-Sleep 1; Disque deux 'attach vdisk' | Out-Null; Start-Sleep 3 }
-    Voir 'chiffrer Secret' { Un 'Secret' $mdp } 0; Voir 'Secret fini' { Finir }; Voir 'contenu des deux' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
-    Brancher; Voir 'Secret verrouille, x non' { "$(Lister 'R:\Secret') $((Lister 'R:\x') -match '^\d+$')" } 'erreur 6002 True'
+    Voir 'chiffrer Secret' { Un 'Dossier secret' $mdp } 0; Voir 'Secret fini' { Finir }; Voir 'contenu des deux' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
+    Brancher; Voir 'Secret verrouille, x non' { "$(Lister 'R:\Dossier secret') $((Lister 'R:\x') -match '^\d+$')" } 'erreur 6002 True'
     Voir 'chiffrer x a cote' { Un 'x' 'un-autre' } 0; Voir 'x fini' { Finir }
-    Voir 'mot de passe de Secret' { [Cle]::Ouvrir('R:\Secret', $mdp) } 'fait'; Voir 'contenu des deux' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
-    Brancher; Voir 'verrouilles tous les deux' { "$(Lister 'R:\Secret') $(Lister 'R:\x')" } 'erreur 6002 erreur 6002'
-    Voir 'un mot de passe n''ouvre que son volume' { "$([Cle]::Ouvrir('R:\', $mdp)) $((Lister 'R:\Secret') -match '^\d+$') $(Lister 'R:\x')" } 'fait True erreur 6002'
+    Voir 'mot de passe de Secret' { [Cle]::Ouvrir('R:\Dossier secret', $mdp) } 'fait'; Voir 'contenu des deux' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
+    Brancher; Voir 'verrouilles tous les deux' { "$(Lister 'R:\Dossier secret') $(Lister 'R:\x')" } 'erreur 6002 erreur 6002'
+    Voir 'un mot de passe n''ouvre que son volume' { "$([Cle]::Ouvrir('R:\', $mdp)) $((Lister 'R:\Dossier secret') -match '^\d+$') $(Lister 'R:\x')" } 'fait True erreur 6002'
     Voir 'puis l''autre' { [Cle]::Ouvrir('R:\', 'un-autre') } 'fait'
     Voir 'contenu relu' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"; Voir 'plus rien a chiffrer' { Clics 'R:' } 'Lock'
     Lancer "$Kit\apfshfs-disk.exe" 'R: /C'; Voir 'sain' { $script:code } 0; Disque deux 'detach vdisk' | Out-Null
