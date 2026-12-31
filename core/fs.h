@@ -130,6 +130,7 @@ int  fs_set_key(struct fs_vol *v, uint32_t vol, const uint8_t key[32]);
 /* Nombre de volumes du conteneur ; 0 pour un volume qui ne se verrouille pas. */
 uint32_t fs_volumes(const struct fs_vol *v);
 int  fs_locked(const struct fs_vol *v, uint32_t vol);
+int  fs_coded(const struct fs_vol *v, uint32_t vol);                    /* chiffre, verrouille ou non */
 const uint8_t *fs_uuid(const struct fs_vol *v, uint32_t vol);           /* 16 octets */
 /* Cle d'un volume deverrouille, pour fs_set_key. HFSP_E_NOTFOUND : verrouille, ou en clair. */
 int  fs_get_key(const struct fs_vol *v, uint32_t vol, uint8_t key[32]);

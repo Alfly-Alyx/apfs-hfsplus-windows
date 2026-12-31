@@ -97,6 +97,8 @@ int  ap_block_key(struct apfs_ct *c, const struct xts_key *key, uint64_t block, 
 void ap_cache_drop(struct apfs_ct *c, uint64_t block);
 int  ap_fs_open(struct apfs_ct *c, struct apfs_fs *f, uint64_t oid);
 /* Places des trousseaux des volumes (debut, longueur en blocs), selon celui du conteneur. */
+/* Trousseau du conteneur, dechiffre ; a effacer puis rendre par ops->free. *len : octets d'entrees, en-tete du trousseau compris (16). */
+int  ap_bag_load(struct apfs_ct *c, uint8_t **out, uint32_t *len);
 int  ap_bag_runs(struct apfs_ct *c, uint64_t (*runs)[2], uint32_t max, uint32_t *n);
 void ap_key_drop(struct apfs_ct *c, struct apfs_fs *f);
 uint64_t ap_checksum(const uint8_t *b, uint32_t size);

@@ -143,6 +143,9 @@ static int bags_open(struct apfs_ct *c, const struct apfs_fs *f, struct bags *b)
     return e;
 }
 
+int ap_bag_load(struct apfs_ct *c, uint8_t **out, uint32_t *len)
+{ return bag_read(c, le64(c->sb + 1296), le64(c->sb + 1304), c->uuid, T_BAG_CT, out, len); }
+
 int ap_bag_runs(struct apfs_ct *c, uint64_t (*runs)[2], uint32_t max, uint32_t *n)
 {
     const uint8_t *d;

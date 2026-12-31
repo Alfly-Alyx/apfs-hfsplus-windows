@@ -1039,6 +1039,9 @@ uint32_t fs_volumes(const struct fs_vol *v)
 int fs_locked(const struct fs_vol *v, uint32_t vol)
 { return vol && vol <= fs_volumes(v) && (v->cs ? v->shut != 0 : v->u.a.fs[vol - 1].err == HFSP_E_LOCKED); }
 
+int fs_coded(const struct fs_vol *v, uint32_t vol)
+{ return fs_locked(v, vol) || (vol && vol <= fs_volumes(v) && (v->cs ? v->cs->key : v->u.a.fs[vol - 1].key) != NULL); }
+
 const uint8_t *fs_uuid(const struct fs_vol *v, uint32_t vol) { return v->cs ? v->cs->uuid : v->u.a.fs[vol - 1].uuid; }
 
 int fs_get_key(const struct fs_vol *v, uint32_t vol, uint8_t key[32])

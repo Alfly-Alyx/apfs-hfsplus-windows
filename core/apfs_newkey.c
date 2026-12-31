@@ -88,6 +88,28 @@ static int new_page(struct apfs_ct *c, struct ap_page **p)
     return e ? e : ap_page_new(c, block, 1, p);
 }
 
+/* Reprend les cles des volumes deja chiffres du conteneur. HFSP_E_UNSUPPORTED : ce volume y est deja, ou il n'y a plus de place. */
+static int old_bag(struct apfs_ct *c, const struct apfs_fs *f, struct ap_page *ct)
+{
+    uint64_t at = le64(c->sb + 1296), blocks = le64(c->sb + 1304);
+    uint8_t *b;
+    uint32_t n, i;
+    int e;
+    if (!at) return HFSP_OK;
+    e = ap_bag_load(c, &b, &n);
+    if (e) return e;
+    if (n < 16 || n + 48 + 512 > c->block_size) e = HFSP_E_UNSUPPORTED;         /* 512 : ce que make_bags ajoute, au plus */
+    for (i = 0; !e && i + 24 <= n - 16; i += (24 + le16(b + 48 + i + 18) + 15) & ~15u) if (!memcmp(b + 48 + i, f->uuid, 16)) e = HFSP_E_UNSUPPORTED;
+    if (!e) {
+        memcpy(ct->data + 48, b + 48, n - 16);
+        put16(ct->data + 34, le16(b + 34)); put32(ct->data + 36, n - 16);
+        e = ap_free(c, NULL, at, blocks);
+    }
+    crypt_wipe(b, 48 + (size_t)n);
+    c->ops->free(c->ctx, b);
+    return e;
+}
+
 static int make_bags(struct apfs_ct *c, const struct apfs_fs *f, const uint8_t *pass, uint32_t plen, const struct apfs_seed *seed)
 {
     struct { struct aes_key a; struct xts_key x; } *t;
@@ -95,6 +117,7 @@ static int make_bags(struct apfs_ct *c, const struct apfs_fs *f, const uint8_t *
     uint8_t w[40], h[32], b[240], at[16];
     int e = new_page(c, &ct);
     if (!e) e = new_page(c, &fs);
+    if (!e) e = old_bag(c, f, ct);
     if (e) return e;
     t = c->ops->alloc(c->ctx, sizeof(*t));
     if (!t) return HFSP_E_NOMEM;
@@ -163,7 +186,7 @@ int apfs_convert_start(struct apfs_ct *c, struct apfs_fs *f, const uint8_t *pass
     uint8_t k[8], *sb;
     int e;
     if (!c->w || f->err || f->ro || f->key || !plen) return HFSP_E_INVAL;
-    if (f->nsnap || f->snap || f->strange || le64(c->sb + 1296)) return HFSP_E_UNSUPPORTED;
+    if (f->nsnap || f->snap || f->strange) return HFSP_E_UNSUPPORTED;
     e = ap_commit(c);           /* plus aucune page en attente : celles d'avant seraient ecrites en clair */
     if (e) return e;
     sb = c->ops->alloc(c->ctx, c->block_size);

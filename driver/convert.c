@@ -133,6 +133,7 @@ NTSTATUS HfspEncrypt(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
         ExAcquireResourceExclusiveLite(&Vcb->Lock, TRUE);
         if (Vcb->Dead || Vcb->Closing) Status = STATUS_VOLUME_DISMOUNTED;
         else if (!Vcb->V.writable) Status = STATUS_MEDIA_WRITE_PROTECTED;
+        else if (fs_converting(&Vcb->V)) Status = STATUS_DEVICE_BUSY;
         else {
             int e;
             if (!Volume && Vcb->V.type == FS_APFS && fs_volumes(&Vcb->V) == 1) Volume = 1;
@@ -159,7 +160,13 @@ NTSTATUS HfspEncrypting(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Sp->Parameters.FileSystemControl.OutputBufferLength < sizeof(r)) return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(&r, sizeof(r));
     ExAcquireResourceSharedLite(&Vcb->Lock, TRUE);
-    if (!Vcb->Dead && Vcb->V.type == FS_APFS) r.Volumes = fs_volumes(&Vcb->V);
+    if (!Vcb->Dead && Vcb->V.type == FS_APFS) {
+        const PHFSP_FCB Fcb = Sp->FileObject->FsContext;
+        ULONG i;
+        r.Volumes = fs_volumes(&Vcb->V);
+        for (i = 1; i <= r.Volumes; i++) r.Clear += !fs_coded(&Vcb->V, i);
+        if (Fcb->Kind != FcbVolume) { r.Here = Fcb->Info.vol; r.Coded = r.Here && fs_coded(&Vcb->V, r.Here); }
+    }
     if (Vcb->Dead) Status = STATUS_VOLUME_DISMOUNTED;
     else if ((r.Volume = fs_converting(&Vcb->V)) != 0) {
         int Phase;

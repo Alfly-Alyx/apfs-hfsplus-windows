@@ -58,7 +58,7 @@ typedef struct { ULONG Locked, Unlocked; } HFSP_STATE;
  * Entree : cette structure, suivie du mot de passe en UTF-8. Volume : 0 si le disque n'en a qu'un. Seed : octets tires au hasard par l'appelant (BCryptGenRandom), qui les efface.
  * Rend la main des que le volume est protege par le mot de passe ; la suite se fait en arriere-plan, et reprend apres une coupure ou un
  * debranchement des que le volume est deverrouille. D'ici la fin, ni un Mac ni une version plus ancienne n'ouvre ce volume.
- * ERROR_NOT_SUPPORTED : instantanes, conteneur qui a deja un volume chiffre, ou Volume nul alors qu'il y en a plusieurs. */
+ * ERROR_NOT_SUPPORTED : instantanes, ou Volume nul alors qu'il y en a plusieurs. ERROR_BUSY : un autre volume de ce disque est en cours. */
 #define FSCTL_HFSP_ENCRYPT CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xA17, METHOD_BUFFERED, FILE_ANY_ACCESS)
 typedef struct { ULONG Volume, Size; UCHAR Seed[96]; } HFSP_ENCRYPT;
 
@@ -70,6 +70,8 @@ typedef struct {
     ULONGLONG Done, Total;  /* octets, a peu pres ; Total nul : pas encore repris */
     LONG Error;             /* dernier NTSTATUS : STATUS_DISK_FULL, il attend de la place */
     ULONG Volumes;          /* volumes APFS du disque ; 0 : un autre format */
+    ULONG Clear;            /* ceux qui ne sont pas chiffres */
+    ULONG Here, Coded;      /* volume du dossier ouvert, 0 pour la racine commune de plusieurs volumes ; Coded : il est chiffre */
 } HFSP_PROGRESS;
 
 #endif

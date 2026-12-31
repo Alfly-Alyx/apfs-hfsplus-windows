@@ -52,9 +52,9 @@ static BOOL IsOurs(WCHAR Letter, HFSP_STATE *State, int *May)
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     Ok = DeviceIoControl(h, FSCTL_HFSP_STATE, NULL, 0, State, sizeof(*State), &n, NULL) && n == sizeof(*State);
     *May = VERBS;
-    if (Ok && !State->Locked && DeviceIoControl(h, FSCTL_HFSP_ENCRYPTING, NULL, 0, &p, sizeof(p), &n, NULL) && n == sizeof(p)) {
+    if (Ok && DeviceIoControl(h, FSCTL_HFSP_ENCRYPTING, NULL, 0, &p, sizeof(p), &n, NULL) && n == sizeof(p)) {
         if (p.Volume) *May = PROGRESS;
-        else if (p.Volumes == 1 && !State->Unlocked && !(Flags & FILE_READ_ONLY_VOLUME)) *May = ENCRYPT;
+        else if (p.Clear && !(Flags & FILE_READ_ONLY_VOLUME)) *May = ENCRYPT;
     }
     CloseHandle(h);
     return Ok;
