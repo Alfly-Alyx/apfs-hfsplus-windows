@@ -24,7 +24,7 @@ static NTSTATUS ReadDirect(PHFSP_FCB Fcb, PIRP Irp, ULONGLONG Off, ULONG Len, UL
         Done = Len;
     }
     while (Done < Len) {
-        uint64_t Disk = Off + Done, Run = Vcb->Size - Disk;
+        uint64_t Disk = Off + Done, Run = Fcb->Kind == FcbVolume ? (uint64_t)Fcb->Header.FileSize.QuadPart - Disk : 0;
         const struct xts_key *Key;
         uint64_t Unit;
         ULONG n, Whole;
@@ -76,6 +76,16 @@ static VOID HoldPaging(PHFSP_FCB Fcb)
     ExAcquireResourceExclusiveLite(&Fcb->Paging, TRUE);
 }
 
+/* Acces direct au-dela de la taille connue : la partition a peut-etre ete agrandie depuis le montage. */
+static VOID Stretch(PHFSP_FCB Fcb, LONGLONG Off, ULONG Len)
+{
+    GET_LENGTH_INFORMATION n;
+    if (Off <= Fcb->Header.FileSize.QuadPart && (LONGLONG)Len <= Fcb->Header.FileSize.QuadPart - Off) return;
+    if (Fcb->Vcb->Gone || !NT_SUCCESS(HfspIoctl(Fcb->Vcb->Target, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &n, sizeof(n)))) return;
+    if (n.Length.QuadPart > Fcb->Header.FileSize.QuadPart)
+        Fcb->Header.FileSize = Fcb->Header.AllocationSize = Fcb->Header.ValidDataLength = n.Length;
+}
+
 NTSTATUS HfspRead(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
 {
     PFILE_OBJECT Fo = Sp->FileObject;
@@ -100,6 +110,7 @@ NTSTATUS HfspRead(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Off.QuadPart < 0) return STATUS_INVALID_PARAMETER;
     if (Fcb->Kind == FcbVolume) Direct = TRUE;
     if (Direct && !Paging && ((Off.LowPart | Len) & (Vcb->Sector - 1))) return STATUS_INVALID_PARAMETER;
+    if (Fcb->Kind == FcbVolume) Stretch(Fcb, Off.QuadPart, Len);
     if (Off.QuadPart >= Fcb->Header.FileSize.QuadPart) return STATUS_END_OF_FILE;
     if ((LONGLONG)Len > Fcb->Header.FileSize.QuadPart - Off.QuadPart)
         Len = (ULONG)(Fcb->Header.FileSize.QuadPart - Off.QuadPart);
@@ -171,8 +182,9 @@ NTSTATUS HfspWrite(PHFSP_VCB Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     if (Off.HighPart == -1 && Off.LowPart == FILE_USE_FILE_POINTER_POSITION) Off = Fo->CurrentByteOffset;
     Irp->IoStatus.Information = 0;
     if (!Len) return STATUS_SUCCESS;
+    if (Off.QuadPart >= 0) Stretch(Fcb, Off.QuadPart, Len);
     if (Off.QuadPart < 0 || ((Off.LowPart | Len) & (Vcb->Sector - 1)) ||
-        (ULONGLONG)Off.QuadPart > Vcb->Size || Len > Vcb->Size - (ULONGLONG)Off.QuadPart)
+        Off.QuadPart > Fcb->Header.FileSize.QuadPart || (LONGLONG)Len > Fcb->Header.FileSize.QuadPart - Off.QuadPart)
         return STATUS_INVALID_PARAMETER;
     if (!Vcb->Dead) {                   /* le contenu connu devient faux : demonter d'abord */
         ExAcquireResourceExclusiveLite(&Global.Lock, TRUE);
