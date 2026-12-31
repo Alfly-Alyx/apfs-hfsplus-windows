@@ -35,7 +35,8 @@ for g in "$1"/*.img.gz; do
     fsck_hfs -fn "/dev/r$V" > /tmp/f 2>&1; r=$?
     mount_hfs -o rdonly "/dev/$V" "$m" || { dit "$n ECHEC montage"; rate=1; }
   fi
-  grep -v 'is greater than current time' /tmp/f > /tmp/g; mv /tmp/g /tmp/f       # nos images portent une date fixe, parfois a venir
+  v=XX; [ -f "$1/$n.vol" ] && v='crypto I/O failed/was skipped'               # l'autre volume du disque, reste verrouille
+  grep -v "is greater than current time\|$v" /tmp/f > /tmp/g; mv /tmp/g /tmp/f       # nos images portent une date fixe, parfois a venir
   if [ $r = 0 ] && ! grep -i 'error\|warning\|invalid\|incorrect\|corrupt' /tmp/f; then dit "$n OK fsck"; else dit "$n ECHEC fsck $r"; rate=1; cat /tmp/f; fi
   (cd "$m" && find . -type f ! -path './.fseventsd*' ! -path './.Spotlight*' ! -path './.Trashes*' ! -path './.journal*' ! -path './*HFS+ Private*' -print0 | xargs -0 shasum -a 256) > /tmp/vu 2>/tmp/e
   # Les noms : HFS+ les rend decomposes, notre liste les a composes. On compare donc les noms sous une seule forme.
