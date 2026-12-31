@@ -29,8 +29,8 @@ public static class Conv {
         using (var h = CreateFile(@"\\.\" + d, 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) return DeviceIoControl(h, 0x9285C, b, b.Length, null, 0, out n, IntPtr.Zero) ? 0 : Marshal.GetLastWin32Error();
     }
     public static string Etat(string d) {       /* volume phase faits total erreur */
-        var o = new byte[32]; int n; using (var h = CreateFile(d + "\\", 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
-            return DeviceIoControl(h, 0x92860, null, 0, o, 32, out n, IntPtr.Zero) ? BitConverter.ToInt32(o, 0) + " " + BitConverter.ToInt32(o, 4) + " " + BitConverter.ToInt64(o, 8) + " " + BitConverter.ToInt64(o, 16) + " " + BitConverter.ToInt32(o, 24).ToString("X") : "erreur " + Marshal.GetLastWin32Error();
+        var o = new byte[48]; int n; using (var h = CreateFile(d + "\\", 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero))
+            return DeviceIoControl(h, 0x92860, null, 0, o, 48, out n, IntPtr.Zero) ? BitConverter.ToInt32(o, 0) + " " + BitConverter.ToInt32(o, 4) + " " + BitConverter.ToInt64(o, 8) + " " + BitConverter.ToInt64(o, 16) + " " + BitConverter.ToInt32(o, 24).ToString("X") : "erreur " + Marshal.GetLastWin32Error();
     }
     /* Combien de fois ces 32 octets, alignes sur 512, se trouvent-ils sur le disque ? */
     public static long Traces(string d, byte[] quoi) {
@@ -130,6 +130,32 @@ Get-Process apfshfs-disk -ErrorAction SilentlyContinue | Stop-Process
 Voir 'verrouiller' { for ($i = 0; $i -lt 10; $i++) { $r = [Cle]::Fermer('M:'); if ($r -ne 'erreur 5') { break }; Start-Sleep -Milliseconds 300 }; $r } 'fait'
 Voir 'mot de passe tape dans la fenetre' { [Cle]::Ouvrir('M:\', $mdp) } 'fait'; Voir 'contenu relu' { (Faux) -replace '^\d+ ' } 0; Disque 'm' 'detach vdisk' | Out-Null
 
+if (Test-Path "$Kit\deux.tgz") {      # deux.vhdx : volumes x et Secret, en clair ; deux.txt : leur contenu
+    Note '== disque a deux volumes'
+    tar -xf "$Kit\deux.tgz" -C C:\essai; $n = @(Get-Content C:\essai\deux.txt -Encoding UTF8).Count
+    Disque deux 'attach vdisk', 'rescan', 'select partition 2', 'assign letter=R noerr' | Out-Null; Disque deux 'select partition 1', 'assign letter=R noerr' | Out-Null; Start-Sleep 2
+    Voir 'contenu' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
+    Lancer "$Kit\apfshfs-disk.exe" 'R: /ENCRYPT'; Voir 'sans dire lequel : la liste, rien de fait' { "$script:code $($script:sortie -match '1\. .*\s+2\. ') $([Conv]::Etat('R:') -match '^0 ')" } '3 True True'
+    Lancer "$Kit\apfshfs-disk.exe" 'R:\Autre /ENCRYPT'; Voir 'nom inconnu : la liste, rien de fait' { "$script:code $([Conv]::Etat('R:') -match '^0 ')" } '3 True'
+    Voir 'demande sans volume refusee' { [Conv]::Lancer('R:', 'x') -ne 0 }
+    Voir 'entree du clic droit' { Clics 'R:' } 'Encrypt...'
+    function Un($nom, $mot) {
+        $p = Start-Process "$Kit\apfshfs-disk.exe" "R:\$nom /ENCRYPT" -PassThru -NoNewWindow -RedirectStandardOutput C:\essai\s.txt; $null = $p.Handle; Note "   $(Saisir $mot), $(Saisir $mot)"
+        if (-not $p.WaitForExit(60000)) { Photo 'bloque'; $p.Kill(); return 'trop long' }; Note "   $((Get-Content C:\essai\s.txt -Raw) -replace "`0", '' -replace '\s+', ' ')"; $p.ExitCode
+    }
+    function Finir { for ($k = 0; $k -lt 90 -and [Conv]::Etat('R:') -notmatch '^0 '; $k++) { Start-Sleep 1 }; [Conv]::Etat('R:') -match '^0 ' }
+    function Brancher { Disque deux 'detach vdisk' | Out-Null; Start-Sleep 1; Disque deux 'attach vdisk' | Out-Null; Start-Sleep 3 }
+    Voir 'chiffrer Secret' { Un 'Secret' $mdp } 0; Voir 'Secret fini' { Finir }; Voir 'contenu des deux' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
+    Brancher; Voir 'Secret verrouille, x non' { "$(Lister 'R:\Secret') $((Lister 'R:\x') -match '^\d+$')" } 'erreur 6002 True'
+    Voir 'chiffrer x a cote' { Un 'x' 'un-autre' } 0; Voir 'x fini' { Finir }
+    Voir 'mot de passe de Secret' { [Cle]::Ouvrir('R:\Secret', $mdp) } 'fait'; Voir 'contenu des deux' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"
+    Brancher; Voir 'verrouilles tous les deux' { "$(Lister 'R:\Secret') $(Lister 'R:\x')" } 'erreur 6002 erreur 6002'
+    Voir 'le mot de passe de l''un n''ouvre pas l''autre' { [Cle]::Ouvrir('R:\x', $mdp) -ne 'fait' }
+    Voir 'chacun le sien' { "$([Cle]::Ouvrir('R:\x', 'un-autre')) $([Cle]::Ouvrir('R:\Secret', $mdp))" } 'fait fait'
+    Voir 'contenu relu' { [Cle]::Liste('R:', 'C:\essai\deux.txt', './') } "$n 0"; Voir 'plus rien a chiffrer' { Clics 'R:' } 'Lock'
+    Lancer "$Kit\apfshfs-disk.exe" 'R: /C'; Voir 'sain' { $script:code } 0; Disque deux 'detach vdisk' | Out-Null
+}
+
 Note '== disques pour macOS : fini, et arrete en route'
 foreach ($i in 1, 2) {
     @("create vdisk file=C:\essai\mac$i.vhdx maximum=62 type=expandable", 'attach vdisk', 'create partition primary size=60', 'assign letter=T') | Set-Content C:\essai\d.txt -Encoding ascii
@@ -142,7 +168,7 @@ foreach ($i in 1, 2) {
     Disque "mac$i" 'detach vdisk' | Out-Null
 }
 Note "ecrans bleus : $(@(Get-ChildItem C:\Windows\MEMORY.DMP, C:\Windows\Minidump -ErrorAction SilentlyContinue).Count)"
-Set-Location C:\essai; tar -czf retour.tgz mac1.vhdx mac2.vhdx mac1.txt mac2.txt $(Get-ChildItem *.png | ForEach-Object Name)
+Set-Location C:\essai; tar -czf retour.tgz mac1.vhdx mac2.vhdx mac1.txt mac2.txt $(if (Test-Path deux.vhdx) { 'deux.vhdx' }) $(Get-ChildItem *.png | ForEach-Object Name)
 '<<<DISQUE'; [Convert]::ToBase64String([IO.File]::ReadAllBytes('C:\essai\retour.tgz'), 'InsertLineBreaks'); 'DISQUE>>>'
 Note "FIN : $script:rate echec(s)"
 exit [Math]::Min($script:rate, 1)

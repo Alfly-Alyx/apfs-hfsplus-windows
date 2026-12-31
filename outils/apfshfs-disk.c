@@ -421,6 +421,7 @@ static DWORD Choose(const wchar_t *Name, const wchar_t *Root, const wchar_t *Fol
     } while (FindNextFileW(f, &d));
     FindClose(f);
     for (i = 0; Folder && i < n; i++) if (!_wcsicmp(Folder, Names[i])) { wcscpy(Chosen, Names[i]); return Which[i]; }
+    if (!n) { wprintf(T(L"%ls : aucun volume a chiffrer, ils le sont tous.\n", L"%ls: no volume to encrypt, they all are already.\n"), Name); return 0; }
     wprintf(T(L"%ls contient plusieurs volumes. Volumes non chiffres :\n", L"%ls contains several volumes. Volumes not encrypted:\n"), Name);
     for (i = 0; i < n; i++) wprintf(L"  %u. %ls\n", (unsigned)i + 1, Names[i]);
     if (!Screen || Folder) { wprintf(T(L"Indiquez lequel : apfshfs-disk %ls\\Nom /ENCRYPT\n", L"Say which one: apfshfs-disk %ls\\Name /ENCRYPT\n"), Name); return 0; }
