@@ -103,7 +103,7 @@ static int mount_apfs(struct fs_vol *v)
     static const uint16_t name[] = { 'A', 'P', 'F', 'S', 0 };
     struct apfs_ct *c = &v->u.a;
     const struct apfs_fs *f = &c->fs[0];
-    uint32_t i;
+    uint32_t i, open = 0;
     v->type = FS_APFS;
     v->fsname = name;
     v->block_size = c->block_size; v->total_blocks = c->blocks; v->free_blocks = c->free_blocks;
@@ -131,7 +131,7 @@ static int mount_apfs(struct fs_vol *v)
         struct fs_info t;
         int e = vol_info(v, i, &t);
         if (e) return e;
-        if (!i || !t.marked) v->root.marked = t.marked;         /* tous, ou aucun */
+        if (!c->fs[i].err && (!open++ || !t.marked)) v->root.marked = t.marked;     /* tous les volumes ouverts, ou aucun */
         if (t.create && (!v->create || t.create < v->create)) v->create = t.create;
         if (t.modify > v->root.modify) v->root.modify = v->root.access = t.modify;
     }
@@ -1618,7 +1618,7 @@ int fs_mark(struct fs_vol *v, struct fs_info *i, int mark)
             struct fs_info t;
             memset(&t, 0, sizeof(t));
             t.vol = k + 1; t.id = APFS_ROOT_ID; t.kind = HFSP_DIR;
-            if (can_write(v, &t)) continue;
+            if (v->u.a.fs[k].err || !fs_can_write(v, &t)) continue;     /* verrouille, abime ou scelle : laisse tel quel */
             n++;
             e = fs_mark(v, &t, mark);
         }
