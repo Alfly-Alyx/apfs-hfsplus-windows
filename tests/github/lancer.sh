@@ -11,6 +11,7 @@ rm -f "$K/volformat.txt"; if [ "$REPARATION" ]; then echo "$REPARATION" > "$K/vo
 # SCRIPT="chiffres.ps1 stockage.ps1 veracrypt.ps1 essai.ps1" : ces essais, chacun sur sa machine, au lieu d'essai.ps1 seul. Chacun a
 # ses disques dans le kit : chiffres.tgz (chiffres.sh), stockage.tgz (stockage.sh), veracrypt.tgz. menu.ps1 et arrachage.ps1 n'en ont pas.
 # MACHINES="windows-2022 windows-2025" : chaque essai sur chacune.
+# AUSSI="a.ps1 b.ps1" : ces essais en plus sur windows-2025.
 # SANS="formatage fenetre" : saute des parties deja reussies avec le meme driver, pour ne refaire que le reste.
 rm -f "$K/sans.txt"; if [ "$SANS" ]; then echo "$SANS" > "$K/sans.txt"; fi
 # Essai seulement : installateur d'avant le changement de nom (ANCIEN=fichier), dont le nouveau doit retirer le pilote. Son
@@ -19,6 +20,7 @@ rm -f "$K/ancien.exe"; if [ "$ANCIEN" ]; then cp "$ANCIEN" "$K/ancien.exe"; fi
 U=$(git -C "$R" remote get-url origin); N=$(git -C "$R" config user.name); M=$(git -C "$R" config user.email)
 mkdir -p "$W/b/.github/workflows"; cp -r "$K" "$W/b/kit"
 sed "s/essai: \[.*/essai: [$(echo ${SCRIPT:-essai.ps1} | tr ' ' ',')]/; s/machine: \[[^]]*/machine: [$(echo ${MACHINES:-windows-2022} | tr ' ' ',')/" "$R/tests/github/windows.yml" > "$W/b/.github/workflows/windows.yml"
+[ -z "$AUSSI" ] || { L=; for E in $AUSSI; do L="$L          - { essai: $E, machine: windows-2025 }\n"; done; sed -i "/^    runs-on/i\\        include:\n${L%??}" "$W/b/.github/workflows/windows.yml"; }
 cd "$W/b"; git init -q -b essais; git add -A
 git -c user.name="$N" -c user.email="$M" commit -qm "Kit d'essai Windows de $(git -C "$R" rev-parse --short HEAD)"
 git push -qf "$U" essais
