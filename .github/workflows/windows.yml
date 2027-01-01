@@ -1,0 +1,26 @@
+# Essai du pilote sur une machine Windows jetable de GitHub. Part seulement quand lancer.sh pousse la branche "essais".
+name: Essai Windows, Fusion
+on:
+  push:
+    branches: [essais-fusion]
+permissions:
+  contents: read
+concurrency:
+  group: essai-fusion-retrait4
+  cancel-in-progress: true
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        essai: [detache.ps1,gros.ps1,fusion-retrait.ps1,fusion.ps1]
+        machine: [windows-2022]     # et celle de MACHINES
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Essai
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "kit\garde.ps1" -Essai ${{ matrix.essai }} -Kit "$PWD\kit"; exit $LASTEXITCODE

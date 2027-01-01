@@ -1,0 +1,13 @@
+# Machine virtuelle Windows sur une machine Linux de GitHub. A mettre dans .github/workflows d'une branche qui ne contient que ce fichier et le kit.
+name: Coupures de courant
+on: { push: { branches: [ essais ] } }
+permissions: { contents: read }
+concurrency: { group: essai-coupures, cancel-in-progress: true }
+jobs:
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy: { fail-fast: false, matrix: { format: [ APFS, 'HFS+ journaled', HFS ] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo bash kit/vm/preparer.sh kit '${{ matrix.format }}'
