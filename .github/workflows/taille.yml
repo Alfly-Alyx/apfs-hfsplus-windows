@@ -1,0 +1,25 @@
+# Essai du pilote sur une machine Windows jetable de GitHub. Part seulement quand lancer.sh pousse la branche "essais".
+name: Taille, Windows
+on:
+  push:
+    branches: [essais-taille]
+permissions:
+  contents: read
+concurrency:
+  group: essai-taille-zones
+  cancel-in-progress: true
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        essai: [taille-zones-bitlocker.ps1]
+        machine: [windows-2022,windows-2025]     # et celle de MACHINES
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+      - name: Essai
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "kit\${{ matrix.essai }}" -Kit "$PWD\kit"; exit $LASTEXITCODE
